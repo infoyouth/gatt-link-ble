@@ -12,7 +12,7 @@ UI-framework dependencies.
 
 ## Requirements and installation
 
-- Python 3.12, 3.13, or 3.14
+- Python 3.14.2 through 3.15.x
 - BLE adapter and a device advertising supported GATT services
 
 Install from PyPI:
