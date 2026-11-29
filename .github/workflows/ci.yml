@@ -34,3 +34,4 @@ jobs:
       - run: uv run --locked ruff check .
       - run: uv run --locked mypy src tests
       - run: uv run --locked pytest
+      - run: uv build
