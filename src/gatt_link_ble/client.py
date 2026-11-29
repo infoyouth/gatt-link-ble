@@ -540,7 +540,7 @@ class GattLinkClient:
                 await self._read_sensor_values(client, ignore_parse_errors=True)
                 self._raise_if_all_characteristics_failed()
                 return
-            except (BleakError, GattConnectionError, GattParseError):
+            except BleakError, GattConnectionError, GattParseError:
                 if client is not None:
                     if self._client is client:
                         self._client = None
