@@ -2,7 +2,8 @@
 
 import asyncio
 import logging
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import fields, replace
 from datetime import UTC, datetime
 from math import isfinite
@@ -21,11 +22,16 @@ from .exceptions import GattConnectionError, GattParseError, GattTimeoutError
 from .models import (
     ConnectionMode,
     DeviceMetadata,
+    GattCharacteristicInfo,
+    GattCharacteristicValue,
     GattDeviceState,
+    GattDiscoverySnapshot,
     GattSensorData,
+    GattServiceInfo,
 )
 from .parsers import DeviceInfoParser
 from .parsers.base import BaseGattParser, normalize_uuid
+from .profiles import get_profiles_for_services
 from .registry import (
     get_characteristics_for_capabilities,
     get_parsers_for_services,
@@ -37,6 +43,8 @@ type BleDeviceSource = BLEDevice | Callable[[], BLEDevice]
 type BleDeviceProvider = Callable[[], BLEDevice | None]
 type StateCallback = Callable[[GattDeviceState], None]
 type DisconnectCallback = Callable[[], None]
+type GattCharacteristicSelector = str | int
+type GattNotificationCallback = Callable[[str, bytes], None]
 
 
 class _SensorUpdates(TypedDict, total=False):
@@ -51,7 +59,7 @@ class _SensorUpdates(TypedDict, total=False):
 
 
 class GattLinkClient:
-    """Read GATT sensor data by polling or maintain a notification connection."""
+    """Discover and communicate with GATT devices with optional sensor parsing."""
 
     def __init__(
         self,
@@ -114,11 +122,35 @@ class GattLinkClient:
         self._connect_attempts = 0
         self._last_error: str | None = None
         self._active_services: tuple[str, ...] = ()
+        self._services: tuple[GattServiceInfo, ...] = ()
+        self._raw_characteristic_values: dict[int, GattCharacteristicValue] = {}
+        self._active_notification_uuids: set[str] = set()
+        self._notification_callbacks: dict[
+            str,
+            list[GattNotificationCallback],
+        ] = {}
 
     @property
     def state(self) -> GattDeviceState:
         """Return the latest immutable device state."""
         return self._state
+
+    @property
+    def discovery(self) -> GattDiscoverySnapshot:
+        """Return the latest generic discovery and raw-value snapshot."""
+        return GattDiscoverySnapshot(
+            address=self._state.address,
+            name=self._state.name,
+            services=self._services,
+            profiles=get_profiles_for_services(
+                self._services,
+                device_name=self._state.name,
+            ),
+            characteristic_values=tuple(
+                self._raw_characteristic_values[handle]
+                for handle in sorted(self._raw_characteristic_values)
+            ),
+        )
 
     def get_diagnostics(self) -> dict[str, Any]:
         """Return a JSON-serializable snapshot of connection diagnostics."""
@@ -177,6 +209,7 @@ class GattLinkClient:
 
         client = self._client
         self._client = None
+        self._active_notification_uuids.clear()
         if client is not None:
             await client.disconnect()
 
@@ -196,6 +229,150 @@ class GattLinkClient:
             if self._client is client:
                 self._client = None
             await client.disconnect()
+
+    async def discover(self) -> GattDiscoverySnapshot:
+        """Connect if needed and return discovered services and raw values."""
+        async with self._using_client():
+            return self.discovery
+
+    async def read_characteristic(
+        self,
+        characteristic: GattCharacteristicSelector,
+    ) -> bytes:
+        """Read a characteristic by UUID or discovered handle, preserving its bytes."""
+        async with self._using_client() as client:
+            target = client.services.get_characteristic(characteristic)
+            if target is None:
+                raise ValueError(f"Unknown GATT characteristic: {characteristic}")
+            if "read" not in target.properties:
+                raise ValueError(f"Characteristic {target.uuid} is not readable")
+            try:
+                data = await client.read_gatt_char(target)
+            except BleakError as err:
+                self._record_characteristic_failure(target.uuid, "read", err)
+                raise
+            self._record_characteristic_success(target.uuid)
+            self._record_characteristic_value(target, data)
+            return bytes(data)
+
+    async def write_characteristic(
+        self,
+        characteristic: GattCharacteristicSelector,
+        data: bytes,
+        *,
+        response: bool | None = None,
+    ) -> None:
+        """Write raw bytes to a characteristic by UUID or discovered handle."""
+        async with self._using_client() as client:
+            target = client.services.get_characteristic(characteristic)
+            if target is None:
+                raise ValueError(f"Unknown GATT characteristic: {characteristic}")
+            properties = target.properties
+            if response is True and "write" not in properties:
+                raise ValueError(
+                    f"Characteristic {target.uuid} does not support write requests"
+                )
+            if response is False and not (
+                "write" in properties or "write-without-response" in properties
+            ):
+                raise ValueError(
+                    f"Characteristic {target.uuid} does not support writes"
+                )
+            if response is None and not (
+                "write" in properties or "write-without-response" in properties
+            ):
+                raise ValueError(
+                    f"Characteristic {target.uuid} does not support writes"
+                )
+            try:
+                await client.write_gatt_char(target, data, response=response)
+            except BleakError as err:
+                self._record_characteristic_failure(target.uuid, "write", err)
+                raise
+            self._record_characteristic_success(target.uuid)
+
+    @asynccontextmanager
+    async def _using_client(self) -> AsyncIterator[BleakClientWithServiceCache]:
+        client = self._client
+        if client is not None and client.is_connected:
+            yield client
+            return
+
+        self._client = None
+        client = await self._establish_connection()
+        self._client = client
+        try:
+            await self._initialize(client)
+            yield client
+        finally:
+            if self._client is client:
+                self._client = None
+            await client.disconnect()
+
+    async def start_notify(
+        self,
+        characteristic_uuid: str,
+        callback: GattNotificationCallback,
+    ) -> None:
+        """Subscribe to raw values for any discovered notify/indicate characteristic."""
+        if self.mode is not ConnectionMode.PUSH or not self._running:
+            raise ValueError("start_notify() requires a running PUSH client")
+        client = self._client
+        if client is None or not client.is_connected:
+            raise GattConnectionError("No active BLE connection")
+
+        normalized_uuid = normalize_uuid(characteristic_uuid)
+        target = client.services.get_characteristic(normalized_uuid)
+        if target is None:
+            raise ValueError(f"Unknown GATT characteristic: {characteristic_uuid}")
+        if not ({"notify", "indicate"} & set(target.properties)):
+            raise ValueError(
+                f"Characteristic {normalized_uuid} does not support notifications"
+            )
+        callbacks = self._notification_callbacks.setdefault(normalized_uuid, [])
+        if callback in callbacks:
+            return
+        callbacks.append(callback)
+        try:
+            if normalized_uuid not in self._active_notification_uuids:
+                await client.start_notify(target, self._on_notification)
+                self._active_notification_uuids.add(normalized_uuid)
+        except BaseException:
+            callbacks.remove(callback)
+            if not callbacks:
+                self._notification_callbacks.pop(normalized_uuid, None)
+            raise
+
+    async def stop_notify(
+        self,
+        characteristic_uuid: str,
+        callback: GattNotificationCallback,
+    ) -> None:
+        """Unsubscribe a raw notification callback."""
+        normalized_uuid = normalize_uuid(characteristic_uuid)
+        callbacks = self._notification_callbacks.get(normalized_uuid)
+        if callbacks is None or callback not in callbacks:
+            raise ValueError(
+                f"No notification callback registered for {normalized_uuid}"
+            )
+        callbacks.remove(callback)
+        if callbacks:
+            return
+        self._notification_callbacks.pop(normalized_uuid)
+        if normalized_uuid in self._parser_by_characteristic:
+            return
+        client = self._client
+        if (
+            client is not None
+            and client.is_connected
+            and normalized_uuid in self._active_notification_uuids
+        ):
+            target = client.services.get_characteristic(normalized_uuid)
+            try:
+                if target is not None:
+                    await client.stop_notify(target)
+            finally:
+                self._active_notification_uuids.discard(normalized_uuid)
 
     async def _establish_connection(
         self,
@@ -236,6 +413,34 @@ class GattLinkClient:
         self._attempted_characteristics.clear()
         self._successful_characteristics.clear()
         self._failed_characteristics.clear()
+        self._active_notification_uuids.clear()
+        self._services = tuple(
+            GattServiceInfo(
+                uuid=service.uuid,
+                handle=service.handle,
+                characteristics=tuple(
+                    GattCharacteristicInfo(
+                        uuid=characteristic.uuid,
+                        service_uuid=service.uuid,
+                        handle=characteristic.handle,
+                        properties=frozenset(characteristic.properties),
+                        description=characteristic.description or "",
+                    )
+                    for characteristic in service.characteristics
+                ),
+            )
+            for service in client.services.services.values()
+        )
+        characteristics_by_handle = {
+            characteristic.handle: (characteristic.uuid, characteristic.service_uuid)
+            for service in self._services
+            for characteristic in service.characteristics
+        }
+        self._raw_characteristic_values = {
+            handle: value
+            for handle, value in self._raw_characteristic_values.items()
+            if characteristics_by_handle.get(handle) == (value.uuid, value.service_uuid)
+        }
         self._active_services = tuple(
             sorted(
                 normalize_uuid(service.uuid)
@@ -293,6 +498,7 @@ class GattLinkClient:
                 self._record_characteristic_failure(char_uuid, "read", err)
                 continue
             self._record_characteristic_success(char_uuid)
+            self._record_characteristic_value(characteristic, data)
             parsed = parser.parse_characteristic(char_uuid, data)
             for field_name, value in parsed.items():
                 if not isinstance(value, str):
@@ -300,6 +506,7 @@ class GattLinkClient:
                         f"Device metadata parser returned a non-string {field_name}"
                     )
                 values[field_name] = value
+            self._record_characteristic_value(characteristic, data, parsed)
 
         current = self._state.metadata
         metadata = DeviceMetadata(
@@ -345,7 +552,28 @@ class GattLinkClient:
                             err,
                         )
                         continue
+                    self._active_notification_uuids.add(normalize_uuid(char_uuid))
                     self._record_characteristic_success(char_uuid)
+
+        for char_uuid in self._notification_callbacks:
+            if char_uuid in self._active_notification_uuids:
+                continue
+            characteristic = client.services.get_characteristic(char_uuid)
+            if characteristic is None or not (
+                {"notify", "indicate"} & set(characteristic.properties)
+            ):
+                _LOGGER.warning(
+                    "Unable to restore notification for characteristic %s",
+                    char_uuid,
+                )
+                continue
+            try:
+                await client.start_notify(characteristic, self._on_notification)
+            except BleakError as err:
+                self._record_characteristic_failure(char_uuid, "notify", err)
+                continue
+            self._active_notification_uuids.add(char_uuid)
+            self._record_characteristic_success(char_uuid)
 
     async def _read_sensor_values(
         self,
@@ -371,10 +599,26 @@ class GattLinkClient:
                 self._record_characteristic_success(char_uuid)
                 self._parse_and_update(
                     parser,
-                    char_uuid,
+                    characteristic,
                     data,
                     ignore_parse_errors=ignore_parse_errors,
                 )
+
+    def _record_characteristic_value(
+        self,
+        characteristic: BleakGATTCharacteristic,
+        data: bytearray | bytes,
+        parsed: dict[str, object] | None = None,
+    ) -> None:
+        self._raw_characteristic_values[characteristic.handle] = (
+            GattCharacteristicValue(
+                uuid=characteristic.uuid,
+                service_uuid=characteristic.service_uuid,
+                handle=characteristic.handle,
+                value=bytes(data),
+                parsed=parsed,
+            )
+        )
 
     def _record_characteristic_success(self, char_uuid: str) -> None:
         normalized_uuid = normalize_uuid(char_uuid)
@@ -408,21 +652,22 @@ class GattLinkClient:
     def _parse_and_update(
         self,
         parser: BaseGattParser,
-        char_uuid: str,
+        characteristic: BleakGATTCharacteristic,
         data: bytearray,
         *,
         ignore_parse_errors: bool,
     ) -> None:
+        char_uuid = normalize_uuid(characteristic.uuid)
+        self._record_characteristic_value(characteristic, data)
         try:
             parsed = parser.parse_characteristic(char_uuid, data)
+            if not isinstance(parsed, dict):
+                raise GattParseError("Parser did not return a mapping")
             sensor_fields = {field.name for field in fields(GattSensorData)}
-            if not parsed.keys() <= sensor_fields:
-                raise GattParseError(
-                    "Parser returned unsupported sensor fields: "
-                    f"{parsed.keys() - sensor_fields}"
-                )
             updates: _SensorUpdates = {}
             for field_name, value in parsed.items():
+                if field_name not in sensor_fields:
+                    continue
                 if field_name == "temperature" and (
                     isinstance(value, float) or value is None
                 ):
@@ -456,6 +701,7 @@ class GattLinkClient:
                         f"Parser returned invalid value for sensor field {field_name}"
                     )
             sensors = replace(self._state.sensors, **updates)
+            self._record_characteristic_value(characteristic, data, parsed)
         except GattParseError:
             if not ignore_parse_errors:
                 raise
@@ -480,19 +726,23 @@ class GattLinkClient:
         data: bytearray,
     ) -> None:
         char_uuid = normalize_uuid(characteristic.uuid)
+        self._record_characteristic_value(characteristic, data)
         parser = self._parser_by_characteristic.get(char_uuid)
-        if parser is None or isinstance(parser, DeviceInfoParser):
-            _LOGGER.warning(
-                "Received a notification for unregistered characteristic %s",
-                char_uuid,
+        if parser is not None and not isinstance(parser, DeviceInfoParser):
+            self._parse_and_update(
+                parser,
+                characteristic,
+                data,
+                ignore_parse_errors=True,
             )
-            return
-        self._parse_and_update(
-            parser,
-            char_uuid,
-            data,
-            ignore_parse_errors=True,
-        )
+        for callback in tuple(self._notification_callbacks.get(char_uuid, ())):
+            try:
+                callback(char_uuid, bytes(data))
+            except Exception:
+                _LOGGER.exception(
+                    "Notification callback for %s raised an exception",
+                    char_uuid,
+                )
 
     def _set_state(self, state: GattDeviceState) -> None:
         self._state = state
@@ -506,6 +756,7 @@ class GattLinkClient:
         if not self._running or client is not self._client:
             return
         self._client = None
+        self._active_notification_uuids.clear()
         if self._reconnect_task is None or self._reconnect_task.done():
             self._reconnect_task = asyncio.create_task(self._reconnect())
 
@@ -575,6 +826,9 @@ class GattLinkClient:
             self._state.address != self._ble_device.address
             or self._state.name != self._ble_device.name
         ):
+            if self._state.address != self._ble_device.address:
+                self._services = ()
+                self._raw_characteristic_values.clear()
             self._set_state(
                 replace(
                     self._state,

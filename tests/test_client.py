@@ -2,6 +2,7 @@ import asyncio
 import struct
 from collections.abc import Callable
 from datetime import UTC
+from typing import ClassVar, Protocol
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
@@ -15,6 +16,7 @@ from gatt_link_ble import ConnectionMode, GattLinkClient
 from gatt_link_ble.const import (
     BATTERY_LEVEL_CHAR_UUID,
     BATTERY_SERVICE_UUID,
+    ENVIRONMENTAL_SENSING_SERVICE_UUID,
     FIRMWARE_REVISION_CHAR_UUID,
     HEART_RATE_MEASUREMENT_CHAR_UUID,
     HUMIDITY_CHAR_UUID,
@@ -33,12 +35,35 @@ from gatt_link_ble.exceptions import (
     GattParseError,
     GattTimeoutError,
 )
+from gatt_link_ble.models import (
+    GattCharacteristicDefinition,
+    GattDeviceProfile,
+    GattSensorData,
+    GattServiceDefinition,
+)
+from gatt_link_ble.registry import (
+    GATT_DEVICE_PROFILE_REGISTRY,
+    GATT_PARSER_REGISTRY,
+    register_gatt_profile,
+)
 
-type ServiceCollectionFactory = Callable[
-    [dict[str, list[CharacteristicPropertyName]]],
-    MagicMock,
-]
+
+class ServiceCollectionFactory(Protocol):
+    def __call__(
+        self,
+        characteristics: dict[str, list[CharacteristicPropertyName]],
+        *,
+        service_uuids: dict[str, str] | None = None,
+    ) -> MagicMock: ...
+
+
 type ClientFactory = Callable[[MagicMock], MagicMock]
+
+UNKNOWN_SERVICE_UUID = "0000fff0-0000-1000-8000-00805f9b34fb"
+UNKNOWN_READ_WRITE_CHAR_UUID = "0000fff1-0000-1000-8000-00805f9b34fb"
+UNKNOWN_NOTIFY_CHAR_UUID = "0000fff2-0000-1000-8000-00805f9b34fb"
+CUSTOM_PARSER_SERVICE_UUID = "0000ffd0-0000-1000-8000-00805f9b34fb"
+CUSTOM_PARSER_CHARACTERISTIC_UUID = "0000ffd1-0000-1000-8000-00805f9b34fb"
 
 
 @pytest.mark.asyncio
@@ -460,7 +485,352 @@ async def test_poll_disconnects_even_when_payload_parsing_fails(
     with pytest.raises(GattParseError):
         await gatt_client.poll()
 
+    assert gatt_client.discovery.characteristic_values[0].value == b""
+    assert gatt_client.discovery.characteristic_values[0].parsed is None
     client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_unknown_gatt_services_and_raw_reads_writes_remain_available(
+    ble_device: BLEDevice,
+    client_factory: ClientFactory,
+    service_collection_factory: ServiceCollectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = service_collection_factory(
+        {UNKNOWN_READ_WRITE_CHAR_UUID: ["read", "write"]},
+        service_uuids={UNKNOWN_READ_WRITE_CHAR_UUID: UNKNOWN_SERVICE_UUID},
+    )
+    client = client_factory(services)
+    client.read_gatt_char.return_value = bytearray(b"\x00\xff")
+    monkeypatch.setattr(
+        "gatt_link_ble.client.establish_connection",
+        AsyncMock(return_value=client),
+    )
+    gatt_client = GattLinkClient(
+        ble_device,
+        ConnectionMode.POLL_AND_DISCONNECT,
+    )
+
+    snapshot = await gatt_client.discover()
+    value = await gatt_client.read_characteristic(UNKNOWN_READ_WRITE_CHAR_UUID)
+    await gatt_client.write_characteristic(1, b"\x08\x09", response=True)
+
+    assert snapshot.profiles == ()
+    assert snapshot.services[0].uuid == UNKNOWN_SERVICE_UUID
+    assert snapshot.services[0].characteristics[0].uuid == UNKNOWN_READ_WRITE_CHAR_UUID
+    assert value == b"\x00\xff"
+    assert gatt_client.discovery.characteristic_values[0].value == value
+    assert gatt_client.state.sensors == GattSensorData()
+    client.write_gatt_char.assert_awaited_once_with(
+        services.get_characteristic(UNKNOWN_READ_WRITE_CHAR_UUID),
+        b"\x08\x09",
+        response=True,
+    )
+    assert client.disconnect.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_raw_gatt_operations_reject_unsupported_characteristics(
+    ble_device: BLEDevice,
+    client_factory: ClientFactory,
+    service_collection_factory: ServiceCollectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = service_collection_factory(
+        {UNKNOWN_NOTIFY_CHAR_UUID: ["notify"]},
+        service_uuids={UNKNOWN_NOTIFY_CHAR_UUID: UNKNOWN_SERVICE_UUID},
+    )
+    client = client_factory(services)
+    monkeypatch.setattr(
+        "gatt_link_ble.client.establish_connection",
+        AsyncMock(return_value=client),
+    )
+    gatt_client = GattLinkClient(
+        ble_device,
+        ConnectionMode.POLL_AND_DISCONNECT,
+    )
+
+    with pytest.raises(ValueError, match="Unknown GATT characteristic"):
+        await gatt_client.read_characteristic("0000fff3-0000-1000-8000-00805f9b34fb")
+    with pytest.raises(ValueError, match="not readable"):
+        await gatt_client.read_characteristic(UNKNOWN_NOTIFY_CHAR_UUID)
+    with pytest.raises(ValueError, match="Unknown GATT characteristic"):
+        await gatt_client.write_characteristic(
+            "0000fff3-0000-1000-8000-00805f9b34fb",
+            b"\x01",
+            response=True,
+        )
+    with pytest.raises(ValueError, match="write requests"):
+        await gatt_client.write_characteristic(
+            UNKNOWN_NOTIFY_CHAR_UUID,
+            b"\x01",
+            response=True,
+        )
+    with pytest.raises(ValueError, match="does not support writes"):
+        await gatt_client.write_characteristic(
+            UNKNOWN_NOTIFY_CHAR_UUID,
+            b"\x01",
+            response=False,
+        )
+    with pytest.raises(ValueError, match="does not support writes"):
+        await gatt_client.write_characteristic(
+            UNKNOWN_NOTIFY_CHAR_UUID,
+            b"\x01",
+        )
+
+    assert client.disconnect.await_count == 6
+
+
+@pytest.mark.asyncio
+async def test_raw_gatt_operations_surface_bleak_errors(
+    ble_device: BLEDevice,
+    client_factory: ClientFactory,
+    service_collection_factory: ServiceCollectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = service_collection_factory(
+        {UNKNOWN_READ_WRITE_CHAR_UUID: ["read", "write"]},
+        service_uuids={UNKNOWN_READ_WRITE_CHAR_UUID: UNKNOWN_SERVICE_UUID},
+    )
+    client = client_factory(services)
+    client.read_gatt_char.side_effect = BleakError("raw read failed")
+    client.write_gatt_char.side_effect = BleakError("raw write failed")
+    monkeypatch.setattr(
+        "gatt_link_ble.client.establish_connection",
+        AsyncMock(return_value=client),
+    )
+    gatt_client = GattLinkClient(
+        ble_device,
+        ConnectionMode.POLL_AND_DISCONNECT,
+    )
+
+    with pytest.raises(BleakError, match="raw read failed"):
+        await gatt_client.read_characteristic(UNKNOWN_READ_WRITE_CHAR_UUID)
+    with pytest.raises(BleakError, match="raw write failed"):
+        await gatt_client.write_characteristic(
+            UNKNOWN_READ_WRITE_CHAR_UUID,
+            b"\x01",
+        )
+
+    assert client.disconnect.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_invalid_parser_values_keep_raw_payloads_and_raise(
+    ble_device: BLEDevice,
+    client_factory: ClientFactory,
+    service_collection_factory: ServiceCollectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = service_collection_factory(
+        {CUSTOM_PARSER_CHARACTERISTIC_UUID: ["read"]},
+        service_uuids={CUSTOM_PARSER_CHARACTERISTIC_UUID: CUSTOM_PARSER_SERVICE_UUID},
+    )
+    client = client_factory(services)
+    client.read_gatt_char.return_value = bytearray(b"\x07")
+    monkeypatch.setattr(
+        "gatt_link_ble.client.establish_connection",
+        AsyncMock(return_value=client),
+    )
+
+    class InvalidBatteryParser:
+        service_uuid: ClassVar[str] = CUSTOM_PARSER_SERVICE_UUID
+        characteristic_uuids: ClassVar[tuple[str, ...]] = (
+            CUSTOM_PARSER_CHARACTERISTIC_UUID,
+        )
+
+        def parse_characteristic(
+            self,
+            characteristic_uuid: str,
+            data: bytearray,
+        ) -> dict[str, object]:
+            return {"battery": "not-an-integer"}
+
+    monkeypatch.setitem(
+        GATT_PARSER_REGISTRY,
+        CUSTOM_PARSER_SERVICE_UUID,
+        InvalidBatteryParser,
+    )
+    gatt_client = GattLinkClient(
+        ble_device,
+        ConnectionMode.POLL_AND_DISCONNECT,
+    )
+
+    with pytest.raises(GattParseError, match="invalid value"):
+        await gatt_client.poll()
+
+    value = gatt_client.discovery.characteristic_values[0]
+    assert value.value == b"\x07"
+    assert value.parsed is None
+
+
+@pytest.mark.asyncio
+async def test_custom_parser_output_does_not_require_sensor_state_fields(
+    ble_device: BLEDevice,
+    client_factory: ClientFactory,
+    service_collection_factory: ServiceCollectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = service_collection_factory(
+        {CUSTOM_PARSER_CHARACTERISTIC_UUID: ["read"]},
+        service_uuids={CUSTOM_PARSER_CHARACTERISTIC_UUID: CUSTOM_PARSER_SERVICE_UUID},
+    )
+    client = client_factory(services)
+    client.read_gatt_char.return_value = bytearray(b"\x07")
+    monkeypatch.setattr(
+        "gatt_link_ble.client.establish_connection",
+        AsyncMock(return_value=client),
+    )
+
+    class DeviceModeParser:
+        service_uuid: ClassVar[str] = CUSTOM_PARSER_SERVICE_UUID
+        characteristic_uuids: ClassVar[tuple[str, ...]] = (
+            CUSTOM_PARSER_CHARACTERISTIC_UUID,
+        )
+
+        def parse_characteristic(
+            self,
+            characteristic_uuid: str,
+            data: bytearray,
+        ) -> dict[str, object]:
+            assert characteristic_uuid == CUSTOM_PARSER_CHARACTERISTIC_UUID
+            return {"device_mode": int.from_bytes(data, "little")}
+
+    monkeypatch.setitem(
+        GATT_PARSER_REGISTRY,
+        CUSTOM_PARSER_SERVICE_UUID,
+        DeviceModeParser,
+    )
+    profile = GattDeviceProfile(
+        profile_id="test-custom-parser-device",
+        name="Test custom parser device",
+        services=(
+            GattServiceDefinition(
+                CUSTOM_PARSER_SERVICE_UUID,
+                (GattCharacteristicDefinition(CUSTOM_PARSER_CHARACTERISTIC_UUID),),
+            ),
+        ),
+    )
+    register_gatt_profile(profile)
+    gatt_client = GattLinkClient(
+        ble_device,
+        ConnectionMode.POLL_AND_DISCONNECT,
+        enabled_capabilities={"battery"},
+    )
+
+    try:
+        state = await gatt_client.poll()
+
+        assert state.sensors == GattSensorData()
+        assert gatt_client.discovery.profiles == (profile,)
+        characteristic_value = gatt_client.discovery.characteristic_values[0]
+        assert characteristic_value.value == b"\x07"
+        assert characteristic_value.parsed == {"device_mode": 7}
+    finally:
+        GATT_DEVICE_PROFILE_REGISTRY.pop(profile.profile_id)
+
+
+@pytest.mark.asyncio
+async def test_unknown_notifications_preserve_and_deliver_raw_payloads(
+    ble_device: BLEDevice,
+    client_factory: ClientFactory,
+    service_collection_factory: ServiceCollectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = service_collection_factory(
+        {UNKNOWN_NOTIFY_CHAR_UUID: ["notify"]},
+        service_uuids={UNKNOWN_NOTIFY_CHAR_UUID: UNKNOWN_SERVICE_UUID},
+    )
+    client = client_factory(services)
+    client.is_connected = True
+    monkeypatch.setattr(
+        "gatt_link_ble.client.establish_connection",
+        AsyncMock(return_value=client),
+    )
+    gatt_client = GattLinkClient(ble_device)
+    callback = Mock()
+
+    await gatt_client.start()
+    snapshot = await gatt_client.discover()
+    assert snapshot.services[0].uuid == UNKNOWN_SERVICE_UUID
+    await gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+    characteristic = services.get_characteristic(UNKNOWN_NOTIFY_CHAR_UUID)
+    assert characteristic is not None
+    notify_callback = client.start_notify.await_args.args[1]
+    await notify_callback(characteristic, bytearray(b"\x00\xff"))
+
+    assert callback.call_args.args == (UNKNOWN_NOTIFY_CHAR_UUID, b"\x00\xff")
+    value = gatt_client.discovery.characteristic_values[0]
+    assert value.uuid == UNKNOWN_NOTIFY_CHAR_UUID
+    assert value.value == b"\x00\xff"
+    assert value.parsed is None
+
+    await gatt_client.stop_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+    client.stop_notify.assert_awaited_once_with(characteristic)
+    await gatt_client.stop()
+
+
+@pytest.mark.asyncio
+async def test_notification_subscriptions_validate_and_manage_callbacks(
+    ble_device: BLEDevice,
+    client_factory: ClientFactory,
+    service_collection_factory: ServiceCollectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = service_collection_factory(
+        {
+            TEMPERATURE_CHAR_UUID: ["read"],
+            UNKNOWN_NOTIFY_CHAR_UUID: ["notify"],
+        },
+        service_uuids={UNKNOWN_NOTIFY_CHAR_UUID: ENVIRONMENTAL_SENSING_SERVICE_UUID},
+    )
+    client = client_factory(services)
+    client.is_connected = True
+    monkeypatch.setattr(
+        "gatt_link_ble.client.establish_connection",
+        AsyncMock(return_value=client),
+    )
+    gatt_client = GattLinkClient(ble_device)
+    callback = Mock()
+    second_callback = Mock()
+
+    with pytest.raises(ValueError, match="running PUSH client"):
+        await gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+
+    await gatt_client.start()
+    with pytest.raises(ValueError, match="Unknown GATT characteristic"):
+        await gatt_client.start_notify(
+            "0000fff3-0000-1000-8000-00805f9b34fb",
+            callback,
+        )
+    with pytest.raises(ValueError, match="does not support notifications"):
+        await gatt_client.start_notify(TEMPERATURE_CHAR_UUID, callback)
+
+    client.is_connected = False
+    with pytest.raises(GattConnectionError, match="No active BLE connection"):
+        await gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+    client.is_connected = True
+
+    client.start_notify.side_effect = BleakError("raw notify failed")
+    with pytest.raises(BleakError, match="raw notify failed"):
+        await gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+    assert UNKNOWN_NOTIFY_CHAR_UUID not in gatt_client._notification_callbacks
+
+    client.start_notify.side_effect = None
+    await gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+    start_count = client.start_notify.await_count
+    await gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+    await gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, second_callback)
+    assert client.start_notify.await_count == start_count
+    with pytest.raises(ValueError, match="No notification callback registered"):
+        await gatt_client.stop_notify(UNKNOWN_NOTIFY_CHAR_UUID, Mock())
+
+    await gatt_client.stop_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+    client.stop_notify.assert_not_awaited()
+    await gatt_client.stop_notify(UNKNOWN_NOTIFY_CHAR_UUID, second_callback)
+    client.stop_notify.assert_awaited_once()
+    await gatt_client.stop()
 
 
 @pytest.mark.asyncio
@@ -491,6 +861,10 @@ async def test_push_starts_notifications_and_updates_state(
     await notify_callback(characteristic, bytearray(b"\x5a"))
     assert gatt_client.state.sensors.battery == 90
     assert state_callback.call_args.args[0] == gatt_client.state
+    raw_callback = Mock()
+    await gatt_client.start_notify(BATTERY_LEVEL_CHAR_UUID, raw_callback)
+    await gatt_client.stop_notify(BATTERY_LEVEL_CHAR_UUID, raw_callback)
+    client.stop_notify.assert_not_awaited()
 
     await gatt_client.stop()
     client.disconnect.assert_awaited_once()
@@ -563,7 +937,13 @@ async def test_disconnect_notifies_and_reconnects_with_backoff(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    services = service_collection_factory({TEMPERATURE_CHAR_UUID: ["read", "notify"]})
+    services = service_collection_factory(
+        {
+            TEMPERATURE_CHAR_UUID: ["read", "notify"],
+            UNKNOWN_NOTIFY_CHAR_UUID: ["notify"],
+        },
+        service_uuids={UNKNOWN_NOTIFY_CHAR_UUID: ENVIRONMENTAL_SENSING_SERVICE_UUID},
+    )
     first_client = client_factory(services)
     second_client = client_factory(services)
     first_client.read_gatt_char.return_value = bytearray(struct.pack("<h", 2000))
@@ -587,6 +967,8 @@ async def test_disconnect_notifies_and_reconnects_with_backoff(
         ble_device_provider=provider,
     )
     await gatt_client.start()
+    raw_callback = Mock()
+    await gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, raw_callback)
 
     connection_callback = establish.await_args_list[0].kwargs["disconnected_callback"]
     assert all(
@@ -605,6 +987,14 @@ async def test_disconnect_notifies_and_reconnects_with_backoff(
     assert gatt_client.state.sensors.temperature == 21.0
     assert gatt_client.state.address == replacement_device.address
     assert provider.call_count == 3
+    unknown_characteristic = services.get_characteristic(UNKNOWN_NOTIFY_CHAR_UUID)
+    assert unknown_characteristic is not None
+    assert (
+        second_client.start_notify.await_args_list[-1].args[0] is unknown_characteristic
+    )
+    reconnect_notification = second_client.start_notify.await_args_list[-1].args[1]
+    await reconnect_notification(unknown_characteristic, bytearray(b"\xff"))
+    raw_callback.assert_called_once_with(UNKNOWN_NOTIFY_CHAR_UUID, b"\xff")
     await gatt_client.stop()
 
 
