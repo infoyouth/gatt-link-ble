@@ -13,7 +13,7 @@ UI-framework dependencies.
 ## Requirements and installation
 
 - Python 3.14.2 through 3.15.x
-- BLE adapter and a device advertising supported GATT services
+- BLE adapter and a BLE device; a registered profile or parser is optional
 
 Install from PyPI:
 
@@ -87,10 +87,20 @@ does not imply that a profile has been validated against physical hardware.
 | Heart Rate Service | `0x180D` | Heart Rate Measurement `0x2A37` |
 | Device Information | `0x180A` | Manufacturer `0x2A29`, Model `0x2A24`, Firmware `0x2A26`, Hardware `0x2A27` |
 | Environmental Sensing | `0x181A` | Temperature `0x2A6E`, Humidity `0x2A6F`, Pressure `0x2A6D` |
-| Nordic Thingy Environment | `ef680200-9b35-4933-9b10-52ffa9740042` | Temperature, pressure, humidity, eCO2, TVOC, color/illuminance |
+| Nordic Thingy:52 profile | `ef680200-9b35-4933-9b10-52ffa9740042` | Temperature, pressure, humidity, eCO2, TVOC, color/illuminance |
 
 Parsed values are available through the immutable `GattDeviceState`,
 `DeviceMetadata`, and `GattSensorData` models.
+
+## Generic discovery and raw GATT access
+
+Profiles and parsers are optional. `await client.discover()` returns services
+and characteristic metadata; `read_characteristic`, `write_characteristic`,
+and PUSH-mode notification methods provide generic raw GATT access. Raw bytes
+remain available in `client.discovery` when a parser is missing or cannot
+decode a payload. Profiles match verified service/characteristic signatures;
+the only built-in device profile is Nordic Thingy:52. Add support by registering
+a `GattDeviceProfile` and parser without changing `GattLinkClient`.
 
 ## Hardware validation
 
@@ -104,9 +114,10 @@ characteristics.
 
 ## Public API and selective capabilities
 
-The stable public API consists of `GattLinkClient`, `ConnectionMode`,
-`GattDeviceState`, `GattSensorData`, `DeviceMetadata`, `GattLinkError`,
-`GattConnectionError`, `GattTimeoutError`, and `GattParseError`.
+The public API includes `GattLinkClient`, `ConnectionMode`, generic discovery
+and profile models, `GattDeviceState`, `GattSensorData`, `DeviceMetadata`,
+profile registration and lookup, `GattLinkError`, `GattConnectionError`,
+`GattTimeoutError`, and `GattParseError`.
 
 By default, the client enables all supported sensor characteristics. Pass
 `enabled_capabilities` to limit sensor reads and notifications to the fields

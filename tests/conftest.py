@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from typing import Protocol
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
@@ -33,10 +34,16 @@ from gatt_link_ble.const import (
     THINGY_TEMPERATURE_CHAR_UUID,
 )
 
-type ServiceCollectionFactory = Callable[
-    [dict[str, list[CharacteristicPropertyName]]],
-    MagicMock,
-]
+
+class ServiceCollectionFactory(Protocol):
+    def __call__(
+        self,
+        characteristics: dict[str, list[CharacteristicPropertyName]],
+        *,
+        service_uuids: dict[str, str] | None = None,
+    ) -> MagicMock: ...
+
+
 type ClientFactory = Callable[[MagicMock], MagicMock]
 
 _SERVICE_BY_CHARACTERISTIC = {
@@ -66,13 +73,36 @@ def ble_device() -> BLEDevice:
 def service_collection_factory() -> ServiceCollectionFactory:
     def build(
         characteristics: dict[str, list[CharacteristicPropertyName]],
+        *,
+        service_uuids: dict[str, str] | None = None,
     ) -> MagicMock:
         collection = MagicMock(spec=BleakGATTServiceCollection)
         services: dict[int, BleakGATTService] = {}
         services_by_uuid: dict[str, BleakGATTService] = {}
         characteristics_by_uuid: dict[str, BleakGATTCharacteristic] = {}
+        service_by_characteristic = {
+            uuid: (service_uuids or {}).get(
+                uuid,
+                _SERVICE_BY_CHARACTERISTIC.get(uuid),
+            )
+            for uuid in characteristics
+        }
+        missing_service_uuids = [
+            uuid
+            for uuid, service_uuid in service_by_characteristic.items()
+            if service_uuid is None
+        ]
+        if missing_service_uuids:
+            raise ValueError(
+                f"Missing service UUIDs for characteristics: {missing_service_uuids}"
+            )
+        complete_service_map = {
+            uuid: service_uuid
+            for uuid, service_uuid in service_by_characteristic.items()
+            if service_uuid is not None
+        }
         for handle, service_uuid in enumerate(
-            sorted({_SERVICE_BY_CHARACTERISTIC[uuid] for uuid in characteristics}),
+            sorted(set(complete_service_map.values())),
             start=1,
         ):
             service = BleakGATTService(None, handle, service_uuid)
@@ -83,7 +113,7 @@ def service_collection_factory() -> ServiceCollectionFactory:
             characteristics.items(),
             start=1,
         ):
-            service = services_by_uuid[_SERVICE_BY_CHARACTERISTIC[char_uuid]]
+            service = services_by_uuid[complete_service_map[char_uuid]]
             characteristic = BleakGATTCharacteristic(
                 None,
                 handle,
@@ -96,11 +126,20 @@ def service_collection_factory() -> ServiceCollectionFactory:
             characteristics_by_uuid[char_uuid] = characteristic
 
         collection.services = services
-        collection.get_characteristic = Mock(
-            side_effect=lambda specifier: characteristics_by_uuid.get(
-                normalize_uuid_str(str(specifier))
-            )
-        )
+
+        def get_characteristic(specifier: object) -> BleakGATTCharacteristic | None:
+            if isinstance(specifier, int):
+                return next(
+                    (
+                        characteristic
+                        for characteristic in characteristics_by_uuid.values()
+                        if characteristic.handle == specifier
+                    ),
+                    None,
+                )
+            return characteristics_by_uuid.get(normalize_uuid_str(str(specifier)))
+
+        collection.get_characteristic = Mock(side_effect=get_characteristic)
         return collection
 
     return build
@@ -112,7 +151,9 @@ def client_factory() -> ClientFactory:
         client = MagicMock(spec=BleakClientWithServiceCache)
         client.services = services
         client.read_gatt_char = AsyncMock(return_value=bytearray())
+        client.write_gatt_char = AsyncMock()
         client.start_notify = AsyncMock()
+        client.stop_notify = AsyncMock()
         client.disconnect = AsyncMock()
         return client
 
