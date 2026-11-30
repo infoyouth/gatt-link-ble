@@ -229,7 +229,9 @@ class GattLinkClient:
     async def stop(self) -> None:
         """Stop notifications and prevent automatic reconnection."""
         self._lifecycle_generation += 1
+        generation = self._lifecycle_generation
         self._running = False
+        client = self._client
         reconnect_task = self._reconnect_task
         self._reconnect_task = None
         if reconnect_task is not None and reconnect_task is not asyncio.current_task():
@@ -240,11 +242,12 @@ class GattLinkClient:
                 pass
 
         async with self._notification_lock:
-            client = self._client
-            self._client = None
-            self._active_notification_uuids.clear()
-        if client is not None:
-            await client.disconnect()
+            if generation == self._lifecycle_generation:
+                if self._client is client:
+                    self._client = None
+                self._active_notification_uuids.clear()
+            if client is not None:
+                await client.disconnect()
 
     async def poll(self) -> GattDeviceState:
         """Connect, read available characteristics, and disconnect."""
@@ -355,6 +358,7 @@ class GattLinkClient:
             client = self._client
             if client is None or not client.is_connected:
                 raise GattConnectionError("No active BLE connection")
+            generation = self._lifecycle_generation
 
             target = client.services.get_characteristic(normalized_uuid)
             if target is None:
@@ -373,28 +377,62 @@ class GattLinkClient:
                         target,
                         self._make_notification_handler(client),
                     )
-                except BaseException:
-                    connection_was_lost = self._running and (
-                        client is not self._client or not client.is_connected
+                except asyncio.CancelledError:
+                    self._remove_notification_callback(normalized_uuid, callback)
+                    cleanup_succeeded = False
+                    if client is self._client and client.is_connected:
+                        cleanup_succeeded = (
+                            await self._cleanup_notification_registration(
+                                client,
+                                target,
+                                normalized_uuid,
+                            )
+                        )
+                    if not cleanup_succeeded:
+                        _LOGGER.warning(
+                            "Unable to confirm cleanup of cancelled notification "
+                            "registration for %s",
+                            normalized_uuid,
+                        )
+                    if self._client is client:
+                        self._active_notification_uuids.discard(normalized_uuid)
+                    raise
+                except Exception:
+                    connection_was_lost = (
+                        generation == self._lifecycle_generation
+                        and self._running
+                        and (client is not self._client or not client.is_connected)
                     )
                     if not connection_was_lost:
-                        callbacks.remove(callback)
-                        if not callbacks:
-                            self._notification_callbacks.pop(normalized_uuid, None)
+                        self._remove_notification_callback(normalized_uuid, callback)
+                    if self._client is client:
+                        self._active_notification_uuids.discard(normalized_uuid)
                     raise
 
-                if (
-                    client is not self._client
-                    or not self._running
-                    or not client.is_connected
-                ):
-                    self._active_notification_uuids.discard(normalized_uuid)
-                    if not self._running:
-                        callbacks.remove(callback)
-                        if not callbacks:
-                            self._notification_callbacks.pop(normalized_uuid, None)
+                if client is not self._client or not client.is_connected:
+                    self._remove_notification_callback(normalized_uuid, callback)
+                    if self._client is client:
+                        self._active_notification_uuids.discard(normalized_uuid)
                     raise GattConnectionError(
                         "Connection changed while registering notification for "
+                        f"{normalized_uuid}"
+                    )
+                if generation != self._lifecycle_generation or not self._running:
+                    self._remove_notification_callback(normalized_uuid, callback)
+                    if client is self._client:
+                        self._active_notification_uuids.discard(normalized_uuid)
+                    if client is self._client and client.is_connected:
+                        try:
+                            await client.stop_notify(target)
+                        except BleakError:
+                            _LOGGER.warning(
+                                "Unable to clean up stale notification registration "
+                                "for %s",
+                                normalized_uuid,
+                                exc_info=True,
+                            )
+                    raise GattConnectionError(
+                        "Lifecycle changed while registering notification for "
                         f"{normalized_uuid}"
                     )
                 self._active_notification_uuids.add(normalized_uuid)
@@ -412,11 +450,11 @@ class GattLinkClient:
                 raise ValueError(
                     f"No notification callback registered for {normalized_uuid}"
                 )
-            callbacks.remove(callback)
-            if callbacks:
+            if len(callbacks) > 1:
+                self._remove_notification_callback(normalized_uuid, callback)
                 return
-            self._notification_callbacks.pop(normalized_uuid)
             if normalized_uuid in self._parser_by_characteristic:
+                self._remove_notification_callback(normalized_uuid, callback)
                 return
             client = self._client
             if (
@@ -425,11 +463,80 @@ class GattLinkClient:
                 and normalized_uuid in self._active_notification_uuids
             ):
                 target = client.services.get_characteristic(normalized_uuid)
-                try:
-                    if target is not None:
+                if target is not None:
+                    try:
                         await client.stop_notify(target)
-                finally:
-                    self._active_notification_uuids.discard(normalized_uuid)
+                    except asyncio.CancelledError:
+                        if client is not self._client or not client.is_connected:
+                            self._remove_notification_callback(
+                                normalized_uuid,
+                                callback,
+                            )
+                            if self._client is client:
+                                self._active_notification_uuids.discard(normalized_uuid)
+                        raise
+                    except Exception:
+                        if client is not self._client or not client.is_connected:
+                            self._remove_notification_callback(
+                                normalized_uuid,
+                                callback,
+                            )
+                            if self._client is client:
+                                self._active_notification_uuids.discard(normalized_uuid)
+                        raise
+                    self._remove_notification_callback(normalized_uuid, callback)
+                    if self._client is client:
+                        self._active_notification_uuids.discard(normalized_uuid)
+                    return
+            self._remove_notification_callback(normalized_uuid, callback)
+            if self._client is client:
+                self._active_notification_uuids.discard(normalized_uuid)
+
+    async def _cleanup_notification_registration(
+        self,
+        client: BleakClientWithServiceCache,
+        characteristic: BleakGATTCharacteristic,
+        characteristic_uuid: str,
+    ) -> bool:
+        cleanup_task = asyncio.create_task(client.stop_notify(characteristic))
+        try:
+            await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError:
+            try:
+                await asyncio.shield(cleanup_task)
+            except asyncio.CancelledError:
+                _LOGGER.warning(
+                    "Cleanup of notification registration for %s was cancelled",
+                    characteristic_uuid,
+                )
+                return False
+            except Exception:
+                _LOGGER.warning(
+                    "Error cleaning up notification registration for %s",
+                    characteristic_uuid,
+                    exc_info=True,
+                )
+                return False
+        except Exception:
+            _LOGGER.warning(
+                "Error cleaning up notification registration for %s",
+                characteristic_uuid,
+                exc_info=True,
+            )
+            return False
+        return True
+
+    def _remove_notification_callback(
+        self,
+        characteristic_uuid: str,
+        callback: GattNotificationCallback,
+    ) -> None:
+        callbacks = self._notification_callbacks.get(characteristic_uuid)
+        if callbacks is None or callback not in callbacks:
+            return
+        callbacks.remove(callback)
+        if not callbacks:
+            self._notification_callbacks.pop(characteristic_uuid, None)
 
     async def _establish_connection(
         self,
