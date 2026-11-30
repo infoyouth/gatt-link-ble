@@ -20,6 +20,7 @@ from .models import (
     GattServiceDefinition,
     GattServiceInfo,
 )
+from .parsers import BaseGattParser
 from .profiles import (
     THINGY52_PROFILE,
     get_profiles_for_services,
@@ -28,6 +29,7 @@ from .profiles import (
 from .registry import register_gatt_parser
 
 __all__ = [
+    "BaseGattParser",
     "ConnectionMode",
     "DeviceMetadata",
     "GattCharacteristicDefinition",

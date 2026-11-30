@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import fields, replace
 from datetime import UTC, datetime
@@ -45,6 +45,10 @@ type StateCallback = Callable[[GattDeviceState], None]
 type DisconnectCallback = Callable[[], None]
 type GattCharacteristicSelector = str | int
 type GattNotificationCallback = Callable[[str, bytes], None]
+type _BleakNotificationHandler = Callable[
+    [BleakGATTCharacteristic, bytearray],
+    Awaitable[None],
+]
 
 
 class _SensorUpdates(TypedDict, total=False):
@@ -115,6 +119,7 @@ class GattLinkClient:
         self._parser_by_characteristic: dict[str, BaseGattParser] = {}
         self._metadata_loaded = False
         self._running = False
+        self._lifecycle_generation = 0
         self._reconnect_task: asyncio.Task[None] | None = None
         self._attempted_characteristics: set[str] = set()
         self._successful_characteristics: set[str] = set()
@@ -125,6 +130,7 @@ class GattLinkClient:
         self._services: tuple[GattServiceInfo, ...] = ()
         self._raw_characteristic_values: dict[int, GattCharacteristicValue] = {}
         self._active_notification_uuids: set[str] = set()
+        self._notification_lock = asyncio.Lock()
         self._notification_callbacks: dict[
             str,
             list[GattNotificationCallback],
@@ -171,22 +177,47 @@ class GattLinkClient:
         if self._running:
             return
 
+        self._lifecycle_generation += 1
+        generation = self._lifecycle_generation
         self._running = True
         client: BleakClientWithServiceCache | None = None
+        client_published = False
         succeeded = False
         try:
             client = await self._establish_connection(self._on_disconnect)
+            if not self._running or generation != self._lifecycle_generation:
+                return
             self._client = client
+            client_published = True
             await self._initialize(client)
+            if not self._running or generation != self._lifecycle_generation:
+                return
+            if self._client is not client:
+                succeeded = True
+                return
             await self._start_notifications(client)
+            if not self._running or generation != self._lifecycle_generation:
+                return
+            if self._client is not client:
+                succeeded = True
+                return
             await self._read_sensor_values(client, ignore_parse_errors=True)
+            if not self._running or generation != self._lifecycle_generation:
+                return
+            if self._client is not client:
+                succeeded = True
+                return
             self._raise_if_all_characteristics_failed()
             succeeded = True
         finally:
             if not succeeded:
-                self._running = False
-                self._client = None
-                if client is not None:
+                if generation == self._lifecycle_generation:
+                    self._running = False
+                    if self._client is client:
+                        self._client = None
+                if client is not None and (
+                    not client_published or generation == self._lifecycle_generation
+                ):
                     try:
                         await client.disconnect()
                     except Exception:
@@ -197,6 +228,7 @@ class GattLinkClient:
 
     async def stop(self) -> None:
         """Stop notifications and prevent automatic reconnection."""
+        self._lifecycle_generation += 1
         self._running = False
         reconnect_task = self._reconnect_task
         self._reconnect_task = None
@@ -207,9 +239,10 @@ class GattLinkClient:
             except asyncio.CancelledError:
                 pass
 
-        client = self._client
-        self._client = None
-        self._active_notification_uuids.clear()
+        async with self._notification_lock:
+            client = self._client
+            self._client = None
+            self._active_notification_uuids.clear()
         if client is not None:
             await client.disconnect()
 
@@ -315,33 +348,56 @@ class GattLinkClient:
         callback: GattNotificationCallback,
     ) -> None:
         """Subscribe to raw values for any discovered notify/indicate characteristic."""
-        if self.mode is not ConnectionMode.PUSH or not self._running:
-            raise ValueError("start_notify() requires a running PUSH client")
-        client = self._client
-        if client is None or not client.is_connected:
-            raise GattConnectionError("No active BLE connection")
-
         normalized_uuid = normalize_uuid(characteristic_uuid)
-        target = client.services.get_characteristic(normalized_uuid)
-        if target is None:
-            raise ValueError(f"Unknown GATT characteristic: {characteristic_uuid}")
-        if not ({"notify", "indicate"} & set(target.properties)):
-            raise ValueError(
-                f"Characteristic {normalized_uuid} does not support notifications"
-            )
-        callbacks = self._notification_callbacks.setdefault(normalized_uuid, [])
-        if callback in callbacks:
-            return
-        callbacks.append(callback)
-        try:
+        async with self._notification_lock:
+            if self.mode is not ConnectionMode.PUSH or not self._running:
+                raise ValueError("start_notify() requires a running PUSH client")
+            client = self._client
+            if client is None or not client.is_connected:
+                raise GattConnectionError("No active BLE connection")
+
+            target = client.services.get_characteristic(normalized_uuid)
+            if target is None:
+                raise ValueError(f"Unknown GATT characteristic: {characteristic_uuid}")
+            if not ({"notify", "indicate"} & set(target.properties)):
+                raise ValueError(
+                    f"Characteristic {normalized_uuid} does not support notifications"
+                )
+            callbacks = self._notification_callbacks.setdefault(normalized_uuid, [])
+            if callback in callbacks:
+                return
+            callbacks.append(callback)
             if normalized_uuid not in self._active_notification_uuids:
-                await client.start_notify(target, self._on_notification)
+                try:
+                    await client.start_notify(
+                        target,
+                        self._make_notification_handler(client),
+                    )
+                except BaseException:
+                    connection_was_lost = self._running and (
+                        client is not self._client or not client.is_connected
+                    )
+                    if not connection_was_lost:
+                        callbacks.remove(callback)
+                        if not callbacks:
+                            self._notification_callbacks.pop(normalized_uuid, None)
+                    raise
+
+                if (
+                    client is not self._client
+                    or not self._running
+                    or not client.is_connected
+                ):
+                    self._active_notification_uuids.discard(normalized_uuid)
+                    if not self._running:
+                        callbacks.remove(callback)
+                        if not callbacks:
+                            self._notification_callbacks.pop(normalized_uuid, None)
+                    raise GattConnectionError(
+                        "Connection changed while registering notification for "
+                        f"{normalized_uuid}"
+                    )
                 self._active_notification_uuids.add(normalized_uuid)
-        except BaseException:
-            callbacks.remove(callback)
-            if not callbacks:
-                self._notification_callbacks.pop(normalized_uuid, None)
-            raise
 
     async def stop_notify(
         self,
@@ -350,29 +406,30 @@ class GattLinkClient:
     ) -> None:
         """Unsubscribe a raw notification callback."""
         normalized_uuid = normalize_uuid(characteristic_uuid)
-        callbacks = self._notification_callbacks.get(normalized_uuid)
-        if callbacks is None or callback not in callbacks:
-            raise ValueError(
-                f"No notification callback registered for {normalized_uuid}"
-            )
-        callbacks.remove(callback)
-        if callbacks:
-            return
-        self._notification_callbacks.pop(normalized_uuid)
-        if normalized_uuid in self._parser_by_characteristic:
-            return
-        client = self._client
-        if (
-            client is not None
-            and client.is_connected
-            and normalized_uuid in self._active_notification_uuids
-        ):
-            target = client.services.get_characteristic(normalized_uuid)
-            try:
-                if target is not None:
-                    await client.stop_notify(target)
-            finally:
-                self._active_notification_uuids.discard(normalized_uuid)
+        async with self._notification_lock:
+            callbacks = self._notification_callbacks.get(normalized_uuid)
+            if callbacks is None or callback not in callbacks:
+                raise ValueError(
+                    f"No notification callback registered for {normalized_uuid}"
+                )
+            callbacks.remove(callback)
+            if callbacks:
+                return
+            self._notification_callbacks.pop(normalized_uuid)
+            if normalized_uuid in self._parser_by_characteristic:
+                return
+            client = self._client
+            if (
+                client is not None
+                and client.is_connected
+                and normalized_uuid in self._active_notification_uuids
+            ):
+                target = client.services.get_characteristic(normalized_uuid)
+                try:
+                    if target is not None:
+                        await client.stop_notify(target)
+                finally:
+                    self._active_notification_uuids.discard(normalized_uuid)
 
     async def _establish_connection(
         self,
@@ -528,22 +585,34 @@ class GattLinkClient:
         self,
         client: BleakClientWithServiceCache,
     ) -> None:
-        for parser in self._parsers:
-            if isinstance(parser, DeviceInfoParser):
-                continue
-            for char_uuid in get_characteristics_for_capabilities(
-                parser,
-                self._enabled_capabilities,
-            ):
-                characteristic = client.services.get_characteristic(char_uuid)
-                if characteristic is None:
+        async with self._notification_lock:
+            notification_handler = self._make_notification_handler(client)
+            for parser in self._parsers:
+                if isinstance(parser, DeviceInfoParser):
                     continue
-                properties = characteristic.properties
-                if "notify" in properties or "indicate" in properties:
+                for char_uuid in get_characteristics_for_capabilities(
+                    parser,
+                    self._enabled_capabilities,
+                ):
+                    if (
+                        not self._running
+                        or self._client is not client
+                        or not client.is_connected
+                    ):
+                        return
+                    normalized_uuid = normalize_uuid(char_uuid)
+                    if normalized_uuid in self._active_notification_uuids:
+                        continue
+                    characteristic = client.services.get_characteristic(char_uuid)
+                    if characteristic is None:
+                        continue
+                    properties = characteristic.properties
+                    if "notify" not in properties and "indicate" not in properties:
+                        continue
                     try:
                         await client.start_notify(
                             characteristic,
-                            self._on_notification,
+                            notification_handler,
                         )
                     except BleakError as err:
                         self._record_characteristic_failure(
@@ -552,28 +621,46 @@ class GattLinkClient:
                             err,
                         )
                         continue
-                    self._active_notification_uuids.add(normalize_uuid(char_uuid))
+                    if (
+                        not self._running
+                        or self._client is not client
+                        or not client.is_connected
+                    ):
+                        return
+                    self._active_notification_uuids.add(normalized_uuid)
                     self._record_characteristic_success(char_uuid)
 
-        for char_uuid in self._notification_callbacks:
-            if char_uuid in self._active_notification_uuids:
-                continue
-            characteristic = client.services.get_characteristic(char_uuid)
-            if characteristic is None or not (
-                {"notify", "indicate"} & set(characteristic.properties)
-            ):
-                _LOGGER.warning(
-                    "Unable to restore notification for characteristic %s",
-                    char_uuid,
-                )
-                continue
-            try:
-                await client.start_notify(characteristic, self._on_notification)
-            except BleakError as err:
-                self._record_characteristic_failure(char_uuid, "notify", err)
-                continue
-            self._active_notification_uuids.add(char_uuid)
-            self._record_characteristic_success(char_uuid)
+            for char_uuid in self._notification_callbacks:
+                if (
+                    not self._running
+                    or self._client is not client
+                    or not client.is_connected
+                ):
+                    return
+                if char_uuid in self._active_notification_uuids:
+                    continue
+                characteristic = client.services.get_characteristic(char_uuid)
+                if characteristic is None or not (
+                    {"notify", "indicate"} & set(characteristic.properties)
+                ):
+                    _LOGGER.warning(
+                        "Unable to restore notification for characteristic %s",
+                        char_uuid,
+                    )
+                    continue
+                try:
+                    await client.start_notify(characteristic, notification_handler)
+                except BleakError as err:
+                    self._record_characteristic_failure(char_uuid, "notify", err)
+                    continue
+                if (
+                    not self._running
+                    or self._client is not client
+                    or not client.is_connected
+                ):
+                    return
+                self._active_notification_uuids.add(char_uuid)
+                self._record_characteristic_success(char_uuid)
 
     async def _read_sensor_values(
         self,
@@ -720,11 +807,26 @@ class GattLinkClient:
             )
         )
 
+    def _make_notification_handler(
+        self,
+        client: BleakClientWithServiceCache,
+    ) -> _BleakNotificationHandler:
+        async def handle_notification(
+            characteristic: BleakGATTCharacteristic,
+            data: bytearray,
+        ) -> None:
+            await self._on_notification(client, characteristic, data)
+
+        return handle_notification
+
     async def _on_notification(
         self,
+        client: BleakClientWithServiceCache,
         characteristic: BleakGATTCharacteristic,
         data: bytearray,
     ) -> None:
+        if not self._running or client is not self._client or not client.is_connected:
+            return
         char_uuid = normalize_uuid(characteristic.uuid)
         self._record_characteristic_value(characteristic, data)
         parser = self._parser_by_characteristic.get(char_uuid)

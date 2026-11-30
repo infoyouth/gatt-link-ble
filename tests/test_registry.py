@@ -37,6 +37,8 @@ from gatt_link_ble.registry import (
     register_gatt_profile,
 )
 
+CUSTOM_SERVICE_UUID = "0000ffc0-0000-1000-8000-00805f9b34fb"
+
 
 def test_built_in_parsers_register_by_service() -> None:
     assert GATT_PARSER_REGISTRY[BATTERY_SERVICE_UUID] is BatteryParser
@@ -44,6 +46,34 @@ def test_built_in_parsers_register_by_service() -> None:
         GATT_PARSER_REGISTRY[ENVIRONMENTAL_SENSING_SERVICE_UUID] is EnvironmentalParser
     )
     assert GATT_PARSER_REGISTRY[HEART_RATE_SERVICE_UUID] is HeartRateParser
+
+
+def test_external_parser_registers_without_a_device_profile() -> None:
+    @register_gatt_parser
+    class CustomParser:
+        service_uuid: ClassVar[str] = CUSTOM_SERVICE_UUID
+        characteristic_uuids: ClassVar[tuple[str, ...]] = ()
+
+        def parse_characteristic(
+            self,
+            char_uuid: str,
+            data: bytearray,
+        ) -> dict[str, object]:
+            return {}
+
+    try:
+        parsers = get_parsers_for_services((CUSTOM_SERVICE_UUID,))
+
+        assert len(parsers) == 1
+        assert type(parsers[0]) is CustomParser
+        assert CUSTOM_SERVICE_UUID in GATT_PARSER_REGISTRY
+        assert CUSTOM_SERVICE_UUID not in {
+            profile_service.uuid
+            for profile in GATT_DEVICE_PROFILE_REGISTRY.values()
+            for profile_service in profile.services
+        }
+    finally:
+        GATT_PARSER_REGISTRY.pop(CUSTOM_SERVICE_UUID, None)
 
 
 def test_registry_matches_normalized_services_and_ignores_unknown() -> None:

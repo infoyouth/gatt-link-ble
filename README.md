@@ -99,8 +99,12 @@ and characteristic metadata; `read_characteristic`, `write_characteristic`,
 and PUSH-mode notification methods provide generic raw GATT access. Raw bytes
 remain available in `client.discovery` when a parser is missing or cannot
 decode a payload. Profiles match verified service/characteristic signatures;
-the only built-in device profile is Nordic Thingy:52. Add support by registering
-a `GattDeviceProfile` and parser without changing `GattLinkClient`.
+the only built-in device profile is Nordic Thingy:52. Profiles and parsers are
+independent: a profile adds identity matching, while a parser decodes known
+payloads. Either may be registered without the other, and neither is needed for
+generic discovery or raw access. Parser registrations are process-wide and
+keyed by service UUID; registering a second parser for the same service raises
+`ValueError`. Add support without changing `GattLinkClient`.
 
 ## Hardware validation
 
@@ -116,7 +120,8 @@ characteristics.
 
 The public API includes `GattLinkClient`, `ConnectionMode`, generic discovery
 and profile models, `GattDeviceState`, `GattSensorData`, `DeviceMetadata`,
-profile registration and lookup, `GattLinkError`, `GattConnectionError`,
+`BaseGattParser`, `register_gatt_parser`, `register_gatt_profile`,
+`get_profiles_for_services`, `GattLinkError`, `GattConnectionError`,
 `GattTimeoutError`, and `GattParseError`.
 
 By default, the client enables all supported sensor characteristics. Pass
@@ -157,6 +162,29 @@ that fail while resolving the current BLE device:
 ```python
 print(client.get_diagnostics())
 ```
+
+## 0.7.x API stability and notifications
+
+Names exported by `gatt_link_ble` and documented client methods are the
+supported public API. The 0.7.x line preserves their names, signatures, and
+documented behavior in patch releases; additive changes are compatible.
+Breaking changes will be called out in release notes and reserved for a new
+minor release. Private members and registry implementation details are not
+stable API.
+
+In PUSH mode, `start_notify(uuid, callback)` registers a callback receiving the
+normalized characteristic UUID and raw `bytes`. Repeating a registration or
+adding another callback for the same characteristic shares one transport
+subscription. `stop_notify(uuid, callback)` removes only that callback; the
+transport subscription stops when no user callback or built-in parser needs
+it. User subscriptions are restored after an unexpected disconnect when the
+characteristic is still available. Registration errors are raised, while
+exceptions from user callbacks are logged and isolated.
+
+`stop()` disconnects and disables automatic reconnection. User callback
+registrations remain configured for a later explicit `start()`; call
+`stop_notify()` to remove one. Use `stop()` in a `finally` block to close the
+transport cleanly.
 
 ## Inspect a device
 
