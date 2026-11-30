@@ -768,7 +768,13 @@ async def test_unknown_notifications_preserve_and_deliver_raw_payloads(
 
     await gatt_client.stop_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
     client.stop_notify.assert_awaited_once_with(characteristic)
+    await gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+    notify_callback_after_resubscribe = client.start_notify.await_args.args[1]
     await gatt_client.stop()
+    await notify_callback_after_resubscribe(characteristic, bytearray(b"\x10\x20"))
+
+    callback.assert_called_once_with(UNKNOWN_NOTIFY_CHAR_UUID, b"\x00\xff")
+    assert gatt_client.discovery.characteristic_values[0].value == b"\x00\xff"
 
 
 @pytest.mark.asyncio
@@ -830,6 +836,150 @@ async def test_notification_subscriptions_validate_and_manage_callbacks(
     client.stop_notify.assert_not_awaited()
     await gatt_client.stop_notify(UNKNOWN_NOTIFY_CHAR_UUID, second_callback)
     client.stop_notify.assert_awaited_once()
+    await gatt_client.stop()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_notification_subscriptions_share_one_transport_subscription(
+    ble_device: BLEDevice,
+    client_factory: ClientFactory,
+    service_collection_factory: ServiceCollectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = service_collection_factory(
+        {UNKNOWN_NOTIFY_CHAR_UUID: ["notify"]},
+        service_uuids={UNKNOWN_NOTIFY_CHAR_UUID: UNKNOWN_SERVICE_UUID},
+    )
+    client = client_factory(services)
+    client.is_connected = True
+    registration_started = asyncio.Event()
+    finish_registration = asyncio.Event()
+
+    async def hold_registration(
+        _characteristic: BleakGATTCharacteristic,
+        _notify_callback: object,
+    ) -> None:
+        registration_started.set()
+        await finish_registration.wait()
+
+    client.start_notify.side_effect = hold_registration
+    monkeypatch.setattr(
+        "gatt_link_ble.client.establish_connection",
+        AsyncMock(return_value=client),
+    )
+    gatt_client = GattLinkClient(ble_device)
+    first_callback = Mock()
+    second_callback = Mock()
+    await gatt_client.start()
+
+    first_subscription = asyncio.create_task(
+        gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, first_callback)
+    )
+    await registration_started.wait()
+    second_subscription = asyncio.create_task(
+        gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, second_callback)
+    )
+    await asyncio.sleep(0)
+    assert client.start_notify.await_count == 1
+
+    finish_registration.set()
+    await asyncio.gather(first_subscription, second_subscription)
+
+    notify_callback = client.start_notify.await_args.args[1]
+    characteristic = services.get_characteristic(UNKNOWN_NOTIFY_CHAR_UUID)
+    assert characteristic is not None
+    await notify_callback(characteristic, bytearray(b"\xff"))
+    first_callback.assert_called_once_with(UNKNOWN_NOTIFY_CHAR_UUID, b"\xff")
+    second_callback.assert_called_once_with(UNKNOWN_NOTIFY_CHAR_UUID, b"\xff")
+    await gatt_client.stop()
+
+
+@pytest.mark.asyncio
+async def test_stale_notification_callback_cannot_update_reconnected_state(
+    ble_device: BLEDevice,
+    client_factory: ClientFactory,
+    service_collection_factory: ServiceCollectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = service_collection_factory({BATTERY_LEVEL_CHAR_UUID: ["read", "notify"]})
+    first_client = client_factory(services)
+    second_client = client_factory(services)
+    first_client.is_connected = True
+    second_client.is_connected = True
+    first_client.read_gatt_char.return_value = bytearray(b"\x32")
+    second_client.read_gatt_char.return_value = bytearray(b"\x5a")
+    establish = AsyncMock(side_effect=[first_client, second_client])
+    monkeypatch.setattr("gatt_link_ble.client.establish_connection", establish)
+    monkeypatch.setattr("gatt_link_ble.client.asyncio.sleep", AsyncMock())
+    gatt_client = GattLinkClient(ble_device)
+
+    await gatt_client.start()
+    old_callback = first_client.start_notify.await_args.args[1]
+    characteristic = services.get_characteristic(BATTERY_LEVEL_CHAR_UUID)
+    assert characteristic is not None
+
+    disconnected_callback = establish.await_args_list[0].kwargs["disconnected_callback"]
+    disconnected_callback(first_client)
+    reconnect_task = gatt_client._reconnect_task
+    assert reconnect_task is not None
+    await reconnect_task
+
+    assert gatt_client.state.sensors.battery == 90
+    current_value = gatt_client.discovery.characteristic_values[0].value
+    assert current_value == b"\x5a"
+
+    await old_callback(characteristic, bytearray(b"\x64"))
+
+    assert gatt_client.state.sensors.battery == 90
+    assert gatt_client.discovery.characteristic_values[0].value == current_value
+    await gatt_client.stop()
+
+
+@pytest.mark.asyncio
+async def test_raw_subscription_survives_repeated_reconnects_without_duplicates(
+    ble_device: BLEDevice,
+    client_factory: ClientFactory,
+    service_collection_factory: ServiceCollectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = service_collection_factory(
+        {UNKNOWN_NOTIFY_CHAR_UUID: ["notify"]},
+        service_uuids={UNKNOWN_NOTIFY_CHAR_UUID: UNKNOWN_SERVICE_UUID},
+    )
+    clients = [client_factory(services) for _ in range(3)]
+    for client in clients:
+        client.is_connected = True
+    establish = AsyncMock(side_effect=clients)
+    monkeypatch.setattr("gatt_link_ble.client.establish_connection", establish)
+    monkeypatch.setattr("gatt_link_ble.client.asyncio.sleep", AsyncMock())
+    gatt_client = GattLinkClient(ble_device)
+    callback = Mock()
+    characteristic = services.get_characteristic(UNKNOWN_NOTIFY_CHAR_UUID)
+    assert characteristic is not None
+
+    await gatt_client.start()
+    await gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+
+    for index, (old_client, new_client) in enumerate(
+        zip(clients, clients[1:], strict=False)
+    ):
+        disconnected_callback = establish.await_args_list[index].kwargs[
+            "disconnected_callback"
+        ]
+        disconnected_callback(old_client)
+        reconnect_task = gatt_client._reconnect_task
+        assert reconnect_task is not None
+        await reconnect_task
+
+        assert new_client.start_notify.await_count == 1
+        notify_callback = new_client.start_notify.await_args.args[1]
+        payload = bytes((index + 1,))
+        await notify_callback(characteristic, bytearray(payload))
+
+    assert [call.args for call in callback.call_args_list] == [
+        (UNKNOWN_NOTIFY_CHAR_UUID, b"\x01"),
+        (UNKNOWN_NOTIFY_CHAR_UUID, b"\x02"),
+    ]
     await gatt_client.stop()
 
 
@@ -1239,6 +1389,127 @@ async def test_cancellation_during_initial_connection_resets_client_state(
     assert not gatt_client._running
     assert gatt_client._client is None
     assert gatt_client._reconnect_task is None
+
+
+@pytest.mark.asyncio
+async def test_stop_during_connection_setup_disconnects_late_client(
+    ble_device: BLEDevice,
+    client_factory: ClientFactory,
+    service_collection_factory: ServiceCollectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = client_factory(service_collection_factory({}))
+    connection_started = asyncio.Event()
+    finish_connection = asyncio.Event()
+
+    async def hold_connection(
+        *_args: object,
+        **_kwargs: object,
+    ) -> BleakClientWithServiceCache:
+        connection_started.set()
+        await finish_connection.wait()
+        return client
+
+    monkeypatch.setattr(
+        "gatt_link_ble.client.establish_connection",
+        AsyncMock(side_effect=hold_connection),
+    )
+    gatt_client = GattLinkClient(ble_device)
+    start_task = asyncio.create_task(gatt_client.start())
+    await connection_started.wait()
+
+    await gatt_client.stop()
+    finish_connection.set()
+    await start_task
+
+    assert not gatt_client._running
+    assert gatt_client._client is None
+    client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_stop_during_initialization_keeps_connection_closed(
+    ble_device: BLEDevice,
+    client_factory: ClientFactory,
+    service_collection_factory: ServiceCollectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = service_collection_factory({MANUFACTURER_NAME_CHAR_UUID: ["read"]})
+    client = client_factory(services)
+    metadata_read_started = asyncio.Event()
+    finish_metadata_read = asyncio.Event()
+
+    async def hold_metadata_read(
+        _characteristic: BleakGATTCharacteristic,
+    ) -> bytearray:
+        metadata_read_started.set()
+        await finish_metadata_read.wait()
+        return bytearray(b"Nordic")
+
+    client.read_gatt_char.side_effect = hold_metadata_read
+    monkeypatch.setattr(
+        "gatt_link_ble.client.establish_connection",
+        AsyncMock(return_value=client),
+    )
+    gatt_client = GattLinkClient(ble_device)
+    start_task = asyncio.create_task(gatt_client.start())
+    await metadata_read_started.wait()
+
+    await gatt_client.stop()
+    finish_metadata_read.set()
+    await start_task
+
+    assert not gatt_client._running
+    assert gatt_client._client is None
+    client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_old_start_cannot_replace_client_after_stop_and_restart(
+    ble_device: BLEDevice,
+    client_factory: ClientFactory,
+    service_collection_factory: ServiceCollectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = service_collection_factory({})
+    old_client = client_factory(services)
+    current_client = client_factory(services)
+    first_connection_started = asyncio.Event()
+    finish_first_connection = asyncio.Event()
+    connection_count = 0
+
+    async def connect(
+        *_args: object,
+        **_kwargs: object,
+    ) -> BleakClientWithServiceCache:
+        nonlocal connection_count
+        connection_count += 1
+        if connection_count == 1:
+            first_connection_started.set()
+            await finish_first_connection.wait()
+            return old_client
+        return current_client
+
+    monkeypatch.setattr(
+        "gatt_link_ble.client.establish_connection",
+        AsyncMock(side_effect=connect),
+    )
+    gatt_client = GattLinkClient(ble_device)
+    old_start = asyncio.create_task(gatt_client.start())
+    await first_connection_started.wait()
+
+    await gatt_client.stop()
+    await gatt_client.start()
+    assert gatt_client._client is current_client
+
+    finish_first_connection.set()
+    await old_start
+
+    assert gatt_client._running
+    assert gatt_client._client is current_client
+    old_client.disconnect.assert_awaited_once()
+    await gatt_client.stop()
+    current_client.disconnect.assert_awaited_once()
 
 
 @pytest.mark.asyncio
