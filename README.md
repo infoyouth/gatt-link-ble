@@ -1,25 +1,39 @@
-# gatt-link-ble
+# GATT Link BLE
 
 [![CI](https://github.com/infoyouth/gatt-link-ble/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/infoyouth/gatt-link-ble/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/gatt-link-ble)](https://pypi.org/project/gatt-link-ble/)
 [![License](https://img.shields.io/pypi/l/gatt-link-ble)](https://github.com/infoyouth/gatt-link-ble/blob/main/LICENSE)
 
-**Connect to BLE GATT devices from Python.** Discover services, read and write
-characteristics, and receive parsed updates—with raw data available even when
-the device is unknown.
+**Connect to BLE GATT devices. Start with raw data. Add structure only when
+you need it.**
 
-Framework-independent, built on Bleak, and requires no device profile to
-connect or explore.
+GATT Link BLE is a lightweight Python library for discovering, connecting to,
+and interacting with Bluetooth Low Energy devices. Use generic GATT services
+and characteristics directly, or add device-specific profiles and parsers
+when you need structured data. Unknown devices do not need predefined profiles;
+device-specific interpretation stays separate from the generic client.
+
+## Features
+
+- Discover GATT services, characteristics, and their properties.
+- Read and write raw characteristic values.
+- Receive raw notifications and indications.
+- Choose PUSH connections or POLL_AND_DISCONNECT reads.
+- Reconnect after unexpected disconnects and restore eligible subscriptions.
+- Add optional device profiles and parsers through public registration APIs.
+- Inspect connection and characteristic diagnostics.
+- Python `>=3.14.2,<3.16`; built on Bleak.
 
 ## Install
-
-Python 3.14.2–3.15.x:
 
 ```shell
 python -m pip install gatt-link-ble
 ```
 
 ## Quick start
+
+This example scans for a device, connects, lists its GATT services, and reads
+the first characteristic that advertises the `read` property.
 
 ```python
 import asyncio
@@ -29,53 +43,66 @@ from gatt_link_ble import ConnectionMode, GattLinkClient
 
 
 async def main() -> None:
-    device = await BleakScanner.find_device_by_address("AA:BB:CC:DD:EE:FF", timeout=10)
+    address = input("BLE address: ")
+    device = await BleakScanner.find_device_by_address(address, timeout=10)
     if device is None:
-        raise RuntimeError("BLE device not found")
+        raise RuntimeError(f"No BLE device found at {address}")
 
-    client = GattLinkClient(device, mode=ConnectionMode.POLL_AND_DISCONNECT)
-    state = await client.poll()
-    print(state)
+    client = GattLinkClient(device, mode=ConnectionMode.PUSH)
+    try:
+        await client.start()
+        snapshot = await client.discover()
+        for service in snapshot.services:
+            print(f"Service {service.uuid}")
+            for characteristic in service.characteristics:
+                print(f"  {characteristic.uuid}: {sorted(characteristic.properties)}")
+
+        readable = next(
+            (
+                characteristic
+                for service in snapshot.services
+                for characteristic in service.characteristics
+                if "read" in characteristic.properties
+            ),
+            None,
+        )
+        if readable is not None:
+            value = await client.read_characteristic(readable.uuid)
+            print(f"Raw value: {value.hex(' ')}")
+    finally:
+        await client.stop()
 
 
 asyncio.run(main())
 ```
 
-Use `ConnectionMode.PUSH` with `await client.start()` for ongoing updates, and
-`await client.stop()` when finished.
+## Unknown BLE devices
 
-## Works with unknown devices
+**No predefined profile? No problem.**
 
-Discover services and characteristics, read or write raw values, and subscribe
-to notifications without registering a profile or parser. Raw payloads remain
-available through `client.discovery`; unknown characteristics are not assigned
-invented meanings, units, or types.
+Discover services and characteristics, inspect their properties, read or write
+raw values, and subscribe to notifications without registering a profile or
+parser. Unknown payloads remain accessible; the library does not guess their
+meaning, units, or data types.
 
-Built-in parsers cover Battery, Heart Rate, Device Information, Environmental
-Sensing, and Nordic Thingy:52 data. Add a profile for device identification or
-a parser for known payloads independently; neither requires changes to the
-generic client. `BaseGattParser`, `register_gatt_parser`, and
-`register_gatt_profile` are public extension points.
+## Profiles and parsers
 
-## Notifications and compatibility
+Profiles describe a device identity and its expected service/characteristic
+signature. Parsers interpret payloads for known characteristics. Register them
+independently with `register_gatt_profile` and `register_gatt_parser`; neither
+is required for generic GATT access.
 
-In PUSH mode, `start_notify(uuid, callback)` delivers the normalized UUID and
-raw `bytes`. Callbacks share a single transport subscription per characteristic;
-user subscriptions are restored after reconnect when the characteristic is
-available. Use `stop_notify(uuid, callback)` to unsubscribe. User callback
-registrations remain configured across `stop()` and an explicit later `start()`.
+## Devices and validation
 
-The 0.7.x public API preserves documented names, signatures, and behavior in
-patch releases. Private members are not stable API.
-
-## Device validation
-
-Nordic Thingy:52 is the only device physically validated by this project.
-Other built-in parsers have automated tests, but are not claimed as
-hardware-validated. BLE access requires a compatible adapter and device.
+| Device | Status |
+| --- | --- |
+| Nordic Thingy:52 | Hardware-validated reference profile, with recorded-payload regression tests. |
+| Other BLE devices | Generic GATT access (adapter/device dependent); no device-specific hardware validation. |
 
 ## Development
 
-Run checks with `uv sync --locked --all-groups`, then `uv run ruff check .`,
-`uv run mypy src tests`, and `uv run pytest`. Tests use mocked BLE transports;
-no hardware is needed.
+- [Live scanner](scripts/live_scan.py) lists nearby devices and can inspect raw readable values.
+- [Tests](tests/) use mocked BLE clients; they do not require hardware.
+- [Issues and bug reports](https://github.com/infoyouth/gatt-link-ble/issues)
+
+Run the test suite with `uv sync --locked --all-groups && uv run pytest`.
