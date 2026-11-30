@@ -29,9 +29,7 @@ from gatt_link_ble import ConnectionMode, GattLinkClient
 
 
 async def main() -> None:
-    device = await BleakScanner.find_device_by_address(
-        "AA:BB:CC:DD:EE:FF", timeout=10
-    )
+    device = await BleakScanner.find_device_by_address("AA:BB:CC:DD:EE:FF", timeout=10)
     if device is None:
         raise RuntimeError("BLE device not found")
 
