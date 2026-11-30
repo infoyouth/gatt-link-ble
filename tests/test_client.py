@@ -199,6 +199,42 @@ async def test_poll_continues_after_a_characteristic_read_fails(
 
 
 @pytest.mark.asyncio
+async def test_invalid_device_metadata_parser_output_raises_gatt_parse_error(
+    ble_device: BLEDevice,
+    client_factory: ClientFactory,
+    service_collection_factory: ServiceCollectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from gatt_link_ble.parsers.device_info import DeviceInfoParser
+
+    services = service_collection_factory(
+        {MANUFACTURER_NAME_CHAR_UUID: ["read"]},
+    )
+    client = client_factory(services)
+    client.read_gatt_char.return_value = bytearray(b"Nordic")
+    monkeypatch.setattr(
+        "gatt_link_ble.client.establish_connection",
+        AsyncMock(return_value=client),
+    )
+
+    def invalid_metadata(
+        _self: DeviceInfoParser,
+        _characteristic_uuid: str,
+        _data: bytearray,
+    ) -> dict[str, object]:
+        return {"manufacturer": 123}
+
+    monkeypatch.setattr(DeviceInfoParser, "parse_characteristic", invalid_metadata)
+    gatt_client = GattLinkClient(
+        ble_device,
+        ConnectionMode.POLL_AND_DISCONNECT,
+    )
+
+    with pytest.raises(GattParseError, match="non-string manufacturer"):
+        await gatt_client.poll()
+
+
+@pytest.mark.asyncio
 async def test_poll_continues_after_device_metadata_read_fails(
     ble_device: BLEDevice,
     client_factory: ClientFactory,
@@ -876,10 +912,15 @@ async def test_concurrent_notification_subscriptions_share_one_transport_subscri
         gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, first_callback)
     )
     await registration_started.wait()
-    second_subscription = asyncio.create_task(
-        gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, second_callback)
-    )
-    await asyncio.sleep(0)
+
+    second_start_requested = asyncio.Event()
+
+    async def subscribe_second_callback() -> None:
+        second_start_requested.set()
+        await gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, second_callback)
+
+    second_subscription = asyncio.create_task(subscribe_second_callback())
+    await second_start_requested.wait()
     assert client.start_notify.await_count == 1
 
     finish_registration.set()
@@ -892,6 +933,554 @@ async def test_concurrent_notification_subscriptions_share_one_transport_subscri
     first_callback.assert_called_once_with(UNKNOWN_NOTIFY_CHAR_UUID, b"\xff")
     second_callback.assert_called_once_with(UNKNOWN_NOTIFY_CHAR_UUID, b"\xff")
     await gatt_client.stop()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_after_transport_registration_cleans_up_and_allows_retry(
+    ble_device: BLEDevice,
+    client_factory: ClientFactory,
+    service_collection_factory: ServiceCollectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = service_collection_factory(
+        {UNKNOWN_NOTIFY_CHAR_UUID: ["notify"]},
+        service_uuids={UNKNOWN_NOTIFY_CHAR_UUID: UNKNOWN_SERVICE_UUID},
+    )
+    client = client_factory(services)
+    client.is_connected = True
+    active_subscriptions: set[str] = set()
+    transport_registered = asyncio.Event()
+    finish_registration = asyncio.Event()
+
+    async def hold_registered_subscription(
+        characteristic: BleakGATTCharacteristic,
+        _notify_callback: object,
+    ) -> None:
+        active_subscriptions.add(characteristic.uuid)
+        transport_registered.set()
+        await finish_registration.wait()
+
+    async def stop_transport_subscription(
+        characteristic: BleakGATTCharacteristic,
+    ) -> None:
+        active_subscriptions.discard(characteristic.uuid)
+
+    client.start_notify.side_effect = hold_registered_subscription
+    client.stop_notify.side_effect = stop_transport_subscription
+    monkeypatch.setattr(
+        "gatt_link_ble.client.establish_connection",
+        AsyncMock(return_value=client),
+    )
+    gatt_client = GattLinkClient(ble_device)
+    callback = Mock()
+    await gatt_client.start()
+
+    registration = asyncio.create_task(
+        gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+    )
+    await transport_registered.wait()
+    registration.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await registration
+
+    assert not active_subscriptions
+    assert client.stop_notify.await_count == 1
+    assert UNKNOWN_NOTIFY_CHAR_UUID not in gatt_client._notification_callbacks
+    assert UNKNOWN_NOTIFY_CHAR_UUID not in gatt_client._active_notification_uuids
+
+    async def successful_registration(
+        characteristic: BleakGATTCharacteristic,
+        _notify_callback: object,
+    ) -> None:
+        active_subscriptions.add(characteristic.uuid)
+
+    client.start_notify.side_effect = successful_registration
+    await gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+
+    assert active_subscriptions == {UNKNOWN_NOTIFY_CHAR_UUID}
+    assert client.start_notify.await_count == 2
+    assert UNKNOWN_NOTIFY_CHAR_UUID in gatt_client._active_notification_uuids
+    await gatt_client.stop()
+
+
+@pytest.mark.asyncio
+async def test_cancellation_before_transport_registration_cleans_up_and_allows_retry(
+    ble_device: BLEDevice,
+    client_factory: ClientFactory,
+    service_collection_factory: ServiceCollectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = service_collection_factory(
+        {UNKNOWN_NOTIFY_CHAR_UUID: ["notify"]},
+        service_uuids={UNKNOWN_NOTIFY_CHAR_UUID: UNKNOWN_SERVICE_UUID},
+    )
+    client = client_factory(services)
+    client.is_connected = True
+    active_subscriptions: set[str] = set()
+    registration_started = asyncio.Event()
+    finish_registration = asyncio.Event()
+
+    async def hold_registration(
+        characteristic: BleakGATTCharacteristic,
+        _notify_callback: object,
+    ) -> None:
+        registration_started.set()
+        await finish_registration.wait()
+        active_subscriptions.add(characteristic.uuid)
+
+    async def stop_transport_subscription(
+        characteristic: BleakGATTCharacteristic,
+    ) -> None:
+        active_subscriptions.discard(characteristic.uuid)
+
+    client.start_notify.side_effect = hold_registration
+    client.stop_notify.side_effect = stop_transport_subscription
+    monkeypatch.setattr(
+        "gatt_link_ble.client.establish_connection",
+        AsyncMock(return_value=client),
+    )
+    gatt_client = GattLinkClient(ble_device)
+    callback = Mock()
+    await gatt_client.start()
+
+    registration = asyncio.create_task(
+        gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+    )
+    await registration_started.wait()
+    registration.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await registration
+
+    assert not active_subscriptions
+    assert client.stop_notify.await_count == 1
+    assert UNKNOWN_NOTIFY_CHAR_UUID not in gatt_client._notification_callbacks
+    assert UNKNOWN_NOTIFY_CHAR_UUID not in gatt_client._active_notification_uuids
+
+    async def successful_registration(
+        characteristic: BleakGATTCharacteristic,
+        _notify_callback: object,
+    ) -> None:
+        active_subscriptions.add(characteristic.uuid)
+
+    client.start_notify.side_effect = successful_registration
+    await gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+
+    assert active_subscriptions == {UNKNOWN_NOTIFY_CHAR_UUID}
+    assert client.start_notify.await_count == 2
+    assert UNKNOWN_NOTIFY_CHAR_UUID in gatt_client._active_notification_uuids
+    await gatt_client.stop()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_registration_clears_state_when_cleanup_fails(
+    ble_device: BLEDevice,
+    client_factory: ClientFactory,
+    service_collection_factory: ServiceCollectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = service_collection_factory(
+        {UNKNOWN_NOTIFY_CHAR_UUID: ["notify"]},
+        service_uuids={UNKNOWN_NOTIFY_CHAR_UUID: UNKNOWN_SERVICE_UUID},
+    )
+    client = client_factory(services)
+    client.is_connected = True
+    registration_started = asyncio.Event()
+
+    async def hold_registration(
+        _characteristic: BleakGATTCharacteristic,
+        _notify_callback: object,
+    ) -> None:
+        registration_started.set()
+        await asyncio.Event().wait()
+
+    client.start_notify.side_effect = hold_registration
+    client.stop_notify.side_effect = BleakError("cleanup failed")
+    monkeypatch.setattr(
+        "gatt_link_ble.client.establish_connection",
+        AsyncMock(return_value=client),
+    )
+    gatt_client = GattLinkClient(ble_device)
+    callback = Mock()
+    await gatt_client.start()
+
+    registration = asyncio.create_task(
+        gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+    )
+    await registration_started.wait()
+    registration.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await registration
+
+    assert UNKNOWN_NOTIFY_CHAR_UUID not in gatt_client._notification_callbacks
+    assert UNKNOWN_NOTIFY_CHAR_UUID not in gatt_client._active_notification_uuids
+
+    client.start_notify.side_effect = None
+    await gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+    assert UNKNOWN_NOTIFY_CHAR_UUID in gatt_client._active_notification_uuids
+    await gatt_client.stop()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_stop_notify_clears_callback_after_connection_loss(
+    ble_device: BLEDevice,
+    client_factory: ClientFactory,
+    service_collection_factory: ServiceCollectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = service_collection_factory(
+        {UNKNOWN_NOTIFY_CHAR_UUID: ["notify"]},
+        service_uuids={UNKNOWN_NOTIFY_CHAR_UUID: UNKNOWN_SERVICE_UUID},
+    )
+    client = client_factory(services)
+    client.is_connected = True
+    monkeypatch.setattr(
+        "gatt_link_ble.client.establish_connection",
+        AsyncMock(return_value=client),
+    )
+    gatt_client = GattLinkClient(ble_device)
+    callback = Mock()
+    await gatt_client.start()
+    await gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+
+    async def lose_connection(
+        _characteristic: BleakGATTCharacteristic,
+    ) -> None:
+        client.is_connected = False
+        raise asyncio.CancelledError
+
+    client.stop_notify.side_effect = lose_connection
+
+    with pytest.raises(asyncio.CancelledError):
+        await gatt_client.stop_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+
+    assert UNKNOWN_NOTIFY_CHAR_UUID not in gatt_client._notification_callbacks
+    assert UNKNOWN_NOTIFY_CHAR_UUID not in gatt_client._active_notification_uuids
+
+
+@pytest.mark.asyncio
+async def test_stop_notify_transport_error_clears_state_after_connection_loss(
+    ble_device: BLEDevice,
+    client_factory: ClientFactory,
+    service_collection_factory: ServiceCollectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = service_collection_factory(
+        {UNKNOWN_NOTIFY_CHAR_UUID: ["notify"]},
+        service_uuids={UNKNOWN_NOTIFY_CHAR_UUID: UNKNOWN_SERVICE_UUID},
+    )
+    client = client_factory(services)
+    client.is_connected = True
+    monkeypatch.setattr(
+        "gatt_link_ble.client.establish_connection",
+        AsyncMock(return_value=client),
+    )
+    gatt_client = GattLinkClient(ble_device)
+    callback = Mock()
+    await gatt_client.start()
+    await gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+
+    async def lose_connection(
+        _characteristic: BleakGATTCharacteristic,
+    ) -> None:
+        client.is_connected = False
+        raise BleakError("connection lost during unsubscribe")
+
+    client.stop_notify.side_effect = lose_connection
+
+    with pytest.raises(BleakError, match="connection lost"):
+        await gatt_client.stop_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+
+    assert UNKNOWN_NOTIFY_CHAR_UUID not in gatt_client._notification_callbacks
+    assert UNKNOWN_NOTIFY_CHAR_UUID not in gatt_client._active_notification_uuids
+
+
+@pytest.mark.asyncio
+async def test_stop_notify_clears_callback_when_characteristic_disappears(
+    ble_device: BLEDevice,
+    client_factory: ClientFactory,
+    service_collection_factory: ServiceCollectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = service_collection_factory(
+        {UNKNOWN_NOTIFY_CHAR_UUID: ["notify"]},
+        service_uuids={UNKNOWN_NOTIFY_CHAR_UUID: UNKNOWN_SERVICE_UUID},
+    )
+    client = client_factory(services)
+    client.is_connected = True
+    monkeypatch.setattr(
+        "gatt_link_ble.client.establish_connection",
+        AsyncMock(return_value=client),
+    )
+    gatt_client = GattLinkClient(ble_device)
+    callback = Mock()
+    await gatt_client.start()
+    await gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+
+    client.services.get_characteristic = Mock(return_value=None)
+    await gatt_client.stop_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+
+    assert UNKNOWN_NOTIFY_CHAR_UUID not in gatt_client._notification_callbacks
+    assert UNKNOWN_NOTIFY_CHAR_UUID not in gatt_client._active_notification_uuids
+    client.stop_notify.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reconnect_keeps_connection_when_subscribed_characteristic_disappears(
+    ble_device: BLEDevice,
+    client_factory: ClientFactory,
+    service_collection_factory: ServiceCollectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    first_services = service_collection_factory(
+        {UNKNOWN_NOTIFY_CHAR_UUID: ["notify"]},
+        service_uuids={UNKNOWN_NOTIFY_CHAR_UUID: UNKNOWN_SERVICE_UUID},
+    )
+    second_services = service_collection_factory({})
+    first_client = client_factory(first_services)
+    second_client = client_factory(second_services)
+    first_client.is_connected = True
+    second_client.is_connected = True
+    establish = AsyncMock(side_effect=[first_client, second_client])
+    monkeypatch.setattr("gatt_link_ble.client.establish_connection", establish)
+    monkeypatch.setattr("gatt_link_ble.client.asyncio.sleep", AsyncMock())
+    gatt_client = GattLinkClient(ble_device)
+    callback = Mock()
+    await gatt_client.start()
+    await gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+
+    disconnected_callback = establish.await_args_list[0].kwargs["disconnected_callback"]
+    disconnected_callback(first_client)
+    reconnect_task = gatt_client._reconnect_task
+    assert reconnect_task is not None
+    await reconnect_task
+
+    assert gatt_client._running
+    assert gatt_client._client is second_client
+    assert second_client.start_notify.await_count == 0
+    assert UNKNOWN_NOTIFY_CHAR_UUID in gatt_client._notification_callbacks
+    assert UNKNOWN_NOTIFY_CHAR_UUID not in gatt_client._active_notification_uuids
+    assert "Unable to restore notification" in caplog.text
+    await gatt_client.stop()
+
+
+@pytest.mark.asyncio
+async def test_failed_transport_unsubscribe_preserves_callback_for_reconnect(
+    ble_device: BLEDevice,
+    client_factory: ClientFactory,
+    service_collection_factory: ServiceCollectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = service_collection_factory(
+        {UNKNOWN_NOTIFY_CHAR_UUID: ["notify"]},
+        service_uuids={UNKNOWN_NOTIFY_CHAR_UUID: UNKNOWN_SERVICE_UUID},
+    )
+    first_client = client_factory(services)
+    second_client = client_factory(services)
+    second_client.is_connected = True
+    establish = AsyncMock(side_effect=[first_client, second_client])
+    monkeypatch.setattr("gatt_link_ble.client.establish_connection", establish)
+    monkeypatch.setattr("gatt_link_ble.client.asyncio.sleep", AsyncMock())
+    gatt_client = GattLinkClient(ble_device)
+    callback = Mock()
+    await gatt_client.start()
+    await gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+    first_client.stop_notify.side_effect = BleakError("unsubscribe failed")
+
+    with pytest.raises(BleakError, match="unsubscribe failed"):
+        await gatt_client.stop_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+
+    assert gatt_client._notification_callbacks[UNKNOWN_NOTIFY_CHAR_UUID] == [callback]
+    assert UNKNOWN_NOTIFY_CHAR_UUID in gatt_client._active_notification_uuids
+
+    disconnected_callback = establish.await_args_list[0].kwargs["disconnected_callback"]
+    disconnected_callback(first_client)
+    reconnect_task = gatt_client._reconnect_task
+    assert reconnect_task is not None
+    await reconnect_task
+
+    assert second_client.start_notify.await_count == 1
+    assert UNKNOWN_NOTIFY_CHAR_UUID in gatt_client._active_notification_uuids
+    await gatt_client.stop()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_registration_after_disconnect_is_not_restored(
+    ble_device: BLEDevice,
+    client_factory: ClientFactory,
+    service_collection_factory: ServiceCollectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = service_collection_factory(
+        {UNKNOWN_NOTIFY_CHAR_UUID: ["notify"]},
+        service_uuids={UNKNOWN_NOTIFY_CHAR_UUID: UNKNOWN_SERVICE_UUID},
+    )
+    first_client = client_factory(services)
+    second_client = client_factory(services)
+    first_client.is_connected = True
+    second_client.is_connected = True
+    establish = AsyncMock(side_effect=[first_client, second_client])
+    monkeypatch.setattr("gatt_link_ble.client.establish_connection", establish)
+    monkeypatch.setattr("gatt_link_ble.client.asyncio.sleep", AsyncMock())
+    gatt_client = GattLinkClient(ble_device)
+    registration_started = asyncio.Event()
+    finish_registration = asyncio.Event()
+
+    async def hold_registration(
+        _characteristic: BleakGATTCharacteristic,
+        _notify_callback: object,
+    ) -> None:
+        registration_started.set()
+        await finish_registration.wait()
+
+    first_client.start_notify.side_effect = hold_registration
+    callback = Mock()
+    await gatt_client.start()
+    registration = asyncio.create_task(
+        gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+    )
+    await registration_started.wait()
+
+    disconnected_callback = establish.await_args_list[0].kwargs["disconnected_callback"]
+    first_client.is_connected = False
+    disconnected_callback(first_client)
+    registration.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await registration
+
+    assert first_client.stop_notify.await_count == 0
+    assert UNKNOWN_NOTIFY_CHAR_UUID not in gatt_client._notification_callbacks
+    reconnect_task = gatt_client._reconnect_task
+    assert reconnect_task is not None
+    await reconnect_task
+
+    assert second_client.start_notify.await_count == 0
+    await gatt_client.stop()
+
+
+@pytest.mark.asyncio
+async def test_stop_during_pending_registration_cleans_stale_transport_subscription(
+    ble_device: BLEDevice,
+    client_factory: ClientFactory,
+    service_collection_factory: ServiceCollectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = service_collection_factory(
+        {UNKNOWN_NOTIFY_CHAR_UUID: ["notify"]},
+        service_uuids={UNKNOWN_NOTIFY_CHAR_UUID: UNKNOWN_SERVICE_UUID},
+    )
+    client = client_factory(services)
+    client.is_connected = True
+    monkeypatch.setattr(
+        "gatt_link_ble.client.establish_connection",
+        AsyncMock(return_value=client),
+    )
+    gatt_client = GattLinkClient(ble_device)
+    registration_started = asyncio.Event()
+    finish_registration = asyncio.Event()
+
+    async def hold_registration(
+        _characteristic: BleakGATTCharacteristic,
+        _notify_callback: object,
+    ) -> None:
+        registration_started.set()
+        await finish_registration.wait()
+
+    client.start_notify.side_effect = hold_registration
+    await gatt_client.start()
+    registration = asyncio.create_task(
+        gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, Mock())
+    )
+    await registration_started.wait()
+
+    stopping = asyncio.create_task(gatt_client.stop())
+    finish_registration.set()
+
+    with pytest.raises(GattConnectionError, match="Lifecycle changed"):
+        await registration
+    await stopping
+
+    assert client.stop_notify.await_count >= 1
+    assert UNKNOWN_NOTIFY_CHAR_UUID not in gatt_client._notification_callbacks
+    assert UNKNOWN_NOTIFY_CHAR_UUID not in gatt_client._active_notification_uuids
+
+
+@pytest.mark.asyncio
+async def test_stop_during_pending_registration_does_not_stop_restarted_client(
+    ble_device: BLEDevice,
+    client_factory: ClientFactory,
+    service_collection_factory: ServiceCollectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    services = service_collection_factory(
+        {UNKNOWN_NOTIFY_CHAR_UUID: ["notify"]},
+        service_uuids={UNKNOWN_NOTIFY_CHAR_UUID: UNKNOWN_SERVICE_UUID},
+    )
+    first_client = client_factory(services)
+    second_client = client_factory(services)
+    first_client.is_connected = True
+    second_client.is_connected = True
+    establish = AsyncMock(side_effect=[first_client, second_client])
+    monkeypatch.setattr("gatt_link_ble.client.establish_connection", establish)
+    gatt_client = GattLinkClient(ble_device)
+    registration_started = asyncio.Event()
+    finish_registration = asyncio.Event()
+    second_initialized = asyncio.Event()
+    original_initialize = gatt_client._initialize
+
+    async def hold_first_registration(
+        _characteristic: BleakGATTCharacteristic,
+        _notify_callback: object,
+    ) -> None:
+        registration_started.set()
+        await finish_registration.wait()
+
+    async def observe_initialization(
+        client: BleakClientWithServiceCache,
+    ) -> None:
+        await original_initialize(client)
+        if client is second_client:
+            second_initialized.set()
+
+    first_client.start_notify.side_effect = hold_first_registration
+    monkeypatch.setattr(gatt_client, "_initialize", observe_initialization)
+    callback = Mock()
+    await gatt_client.start()
+    registration = asyncio.create_task(
+        gatt_client.start_notify(UNKNOWN_NOTIFY_CHAR_UUID, callback)
+    )
+    await registration_started.wait()
+
+    stop_entered = asyncio.Event()
+    original_stop = gatt_client.stop
+
+    async def observed_stop() -> None:
+        stop_entered.set()
+        await original_stop()
+
+    monkeypatch.setattr(gatt_client, "stop", observed_stop)
+    stopping = asyncio.create_task(gatt_client.stop())
+    await stop_entered.wait()
+    restarting = asyncio.create_task(gatt_client.start())
+    await second_initialized.wait()
+    finish_registration.set()
+
+    with pytest.raises(GattConnectionError, match="Connection changed"):
+        await registration
+    await asyncio.gather(stopping, restarting)
+
+    assert gatt_client._running
+    assert gatt_client._client is second_client
+    assert second_client.is_connected
+    assert first_client.disconnect.await_count == 1
+    assert second_client.disconnect.await_count == 0
+    assert UNKNOWN_NOTIFY_CHAR_UUID not in gatt_client._notification_callbacks
+    assert second_client.start_notify.await_count == 0
+    await original_stop()
 
 
 @pytest.mark.asyncio
