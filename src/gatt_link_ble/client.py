@@ -130,6 +130,7 @@ class GattLinkClient:
         self._services: tuple[GattServiceInfo, ...] = ()
         self._raw_characteristic_values: dict[int, GattCharacteristicValue] = {}
         self._active_notification_uuids: set[str] = set()
+        self._uncertain_notification_uuids: set[str] = set()
         self._notification_lock = asyncio.Lock()
         self._notification_callbacks: dict[
             str,
@@ -246,6 +247,7 @@ class GattLinkClient:
                 if self._client is client:
                     self._client = None
                 self._active_notification_uuids.clear()
+                self._uncertain_notification_uuids.clear()
             if client is not None:
                 await client.disconnect()
 
@@ -371,6 +373,16 @@ class GattLinkClient:
             if callback in callbacks:
                 return
             callbacks.append(callback)
+            if normalized_uuid in self._uncertain_notification_uuids:
+                try:
+                    await client.stop_notify(target)
+                except asyncio.CancelledError:
+                    self._remove_notification_callback(normalized_uuid, callback)
+                    raise
+                except Exception:
+                    self._remove_notification_callback(normalized_uuid, callback)
+                    raise
+                self._uncertain_notification_uuids.discard(normalized_uuid)
             if normalized_uuid not in self._active_notification_uuids:
                 try:
                     await client.start_notify(
@@ -389,11 +401,14 @@ class GattLinkClient:
                             )
                         )
                     if not cleanup_succeeded:
+                        self._uncertain_notification_uuids.add(normalized_uuid)
                         _LOGGER.warning(
                             "Unable to confirm cleanup of cancelled notification "
                             "registration for %s",
                             normalized_uuid,
                         )
+                    else:
+                        self._uncertain_notification_uuids.discard(normalized_uuid)
                     if self._client is client:
                         self._active_notification_uuids.discard(normalized_uuid)
                     raise
@@ -467,13 +482,20 @@ class GattLinkClient:
                     try:
                         await client.stop_notify(target)
                     except asyncio.CancelledError:
-                        if client is not self._client or not client.is_connected:
-                            self._remove_notification_callback(
+                        self._remove_notification_callback(normalized_uuid, callback)
+                        if self._client is client:
+                            self._active_notification_uuids.discard(normalized_uuid)
+                        cleanup_succeeded = (
+                            await self._cleanup_notification_registration(
+                                client,
+                                target,
                                 normalized_uuid,
-                                callback,
                             )
-                            if self._client is client:
-                                self._active_notification_uuids.discard(normalized_uuid)
+                        )
+                        if cleanup_succeeded:
+                            self._uncertain_notification_uuids.discard(normalized_uuid)
+                        elif client is self._client:
+                            self._uncertain_notification_uuids.add(normalized_uuid)
                         raise
                     except Exception:
                         if client is not self._client or not client.is_connected:
@@ -487,6 +509,7 @@ class GattLinkClient:
                     self._remove_notification_callback(normalized_uuid, callback)
                     if self._client is client:
                         self._active_notification_uuids.discard(normalized_uuid)
+                        self._uncertain_notification_uuids.discard(normalized_uuid)
                     return
             self._remove_notification_callback(normalized_uuid, callback)
             if self._client is client:
@@ -578,6 +601,7 @@ class GattLinkClient:
         self._successful_characteristics.clear()
         self._failed_characteristics.clear()
         self._active_notification_uuids.clear()
+        self._uncertain_notification_uuids.clear()
         self._services = tuple(
             GattServiceInfo(
                 uuid=service.uuid,
@@ -966,6 +990,7 @@ class GattLinkClient:
             return
         self._client = None
         self._active_notification_uuids.clear()
+        self._uncertain_notification_uuids.clear()
         if self._reconnect_task is None or self._reconnect_task.done():
             self._reconnect_task = asyncio.create_task(self._reconnect())
 
