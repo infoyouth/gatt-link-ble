@@ -1,10 +1,22 @@
-name: Release
+name: 🚀 Release
 
 on:
   workflow_run:
     workflows: ["CI"]
     types: [completed]
     branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_type:
+        description: Use automatic commit analysis or force a release bump
+        required: true
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+        default: auto
 
 permissions:
   contents: read
@@ -16,10 +28,14 @@ concurrency:
 jobs:
   release:
     if: >-
+      (github.event_name == 'workflow_run' &&
       github.event.workflow_run.conclusion == 'success' &&
       github.event.workflow_run.head_branch == 'main' &&
-      !startsWith(github.event.workflow_run.head_commit.message, 'chore(release):')
-    name: Create semantic release
+      !startsWith(github.event.workflow_run.head_commit.message, 'chore(release):'))
+      ||
+      (github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main')
+    name: 📦 Create semantic release
     runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -28,34 +44,64 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.RELEASE_PAT }}
 
-      - name: Confirm CI checked the current main commit
+      - name: 🔎 Confirm CI checked the current main commit
         id: current-main
         env:
-          CI_SHA: ${{ github.event.workflow_run.head_sha }}
+          CI_SHA: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ secrets.RELEASE_PAT }}
         run: |
           if [[ "$(git rev-parse HEAD)" == "$CI_SHA" ]]; then
+            if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+              ci_passed="$(gh run list \
+                --workflow ci.yml \
+                --branch main \
+                --commit "$CI_SHA" \
+                --limit 100 \
+                --json conclusion \
+                --jq 'any(.[]; .conclusion == "success")')"
+              if [[ "$ci_passed" != "true" ]]; then
+                echo "No successful CI run exists for main commit $CI_SHA" >&2
+                exit 1
+              fi
+            fi
             echo "current=true" >> "$GITHUB_OUTPUT"
           else
-            echo "CI result is stale; main has advanced"
+            echo "CI result is stale; main has advanced beyond $CI_SHA"
             echo "current=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+      - name: 🐍 Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: steps.current-main.outputs.current == 'true'
         with:
           python-version: "3.15.2"
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: ⚡ Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         if: steps.current-main.outputs.current == 'true'
         with:
           enable-cache: true
 
-      - name: Install uv.lock
+      - name: 📚 Install locked dependencies
         if: steps.current-main.outputs.current == 'true'
         run: uv sync --locked --all-groups
 
-      - name: Release with Python Semantic Release
+      - name: 🏷️ Release with Python Semantic Release
         if: steps.current-main.outputs.current == 'true'
         env:
           GH_TOKEN: ${{ secrets.RELEASE_PAT }}
-        run: uv run --with python-semantic-release==10.7.0 --no-project semantic-release version
+          RELEASE_TYPE: ${{ inputs.release_type || 'auto' }}
+        run: |
+          case "$RELEASE_TYPE" in
+            auto)
+              uv run --with python-semantic-release==10.7.0 --no-project semantic-release version
+              ;;
+            patch|minor|major)
+              uv run --with python-semantic-release==10.7.0 --no-project semantic-release version "--$RELEASE_TYPE"
+              ;;
+            *)
+              echo "Unsupported release type: $RELEASE_TYPE" >&2
+              exit 1
+              ;;
+          esac
