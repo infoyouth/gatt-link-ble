@@ -7,7 +7,7 @@ name = "gatt-link-ble"
 version = "0.7.1"
 description = "Async BLE GATT discovery, parsing, and state updates."
 readme = "README.md"
-requires-python = ">=3.14.2,<3.16"
+requires-python = ">=3.12,<3.16"
 license = "MIT"
 authors = [{ name = "infoyouth" }]
 dependencies = [
@@ -16,6 +16,8 @@ dependencies = [
 ]
 classifiers = [
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3.15",
     "Programming Language :: Python :: 3 :: Only",
@@ -41,13 +43,13 @@ packages = ["src/gatt_link_ble"]
 
 [tool.ruff]
 line-length = 88
-target-version = "py314"
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
 
 [tool.mypy]
-python_version = "3.14"
+python_version = "3.12"
 strict = true
 warn_return_any = true
 mypy_path = "src"
