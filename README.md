@@ -22,7 +22,7 @@ device-specific interpretation stays separate from the generic client.
 - Reconnect after unexpected disconnects and restore eligible subscriptions.
 - Add optional device profiles and parsers through public registration APIs.
 - Inspect connection and characteristic diagnostics.
-- Python `>=3.14.2,<3.16`; built on Bleak.
+- Python `>=3.12,<3.16`; built on Bleak.
 
 ## Install
 
@@ -92,12 +92,10 @@ signature. Parsers interpret payloads for known characteristics. Register them
 independently with `register_gatt_profile` and `register_gatt_parser`; neither
 is required for generic GATT access.
 
-## Devices and validation
+## Tested devices
 
-| Device | Status |
-| --- | --- |
-| Nordic Thingy:52 | Hardware-validated reference profile, with recorded-payload regression tests. |
-| Other BLE devices | Generic GATT access (adapter/device dependent); no device-specific hardware validation. |
+- Nordic Thingy:52
+- Seeed XIAO ESP32-S3
 
 ## Development
 
