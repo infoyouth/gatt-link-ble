@@ -6,3 +6,7 @@ __pycache__/
 .ruff_cache/
 .coverage
 dist/
+
+# Local planning documents
+gatt_link_12_month_roadmap.md
+gatt_link_ble_12_month_roadmap.md
